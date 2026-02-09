@@ -8,18 +8,11 @@ from __future__ import annotations
 from typing import Optional
 
 
-def _pages_text(pages: Optional[int], kind: str) -> str:
-    """Helper to format page/slide count text"""
-    if not pages:
-        return "10 slides" if kind == "presentation" else "12-15 pages"
-    return f"{pages} slides" if kind == "presentation" else f"{pages} pages"
-
-
 # ==================== GENERIC MODE PROMPTS ====================
 
 def generic_presentation_prompt(prompt_text: str, pages: Optional[int] = None) -> str:
     """Generic mode presentation prompt (uses bosch_logo.png and bgsw_font.ttf)"""
-    pages_text = _pages_text(pages, "presentation")
+    pages_text = pages
     return f'''"{prompt_text}"
 
 GENERIC MARKET RESEARCH PRESENTATION - LATEX GENERATION
@@ -27,7 +20,7 @@ GENERIC MARKET RESEARCH PRESENTATION - LATEX GENERATION
 Generate a COMPLETE, ERROR-FREE, lualatex-compatible Beamer presentation with:
 
 FORMAT: 16:9 aspect ratio
-LENGTH: {pages_text}
+LENGTH: {pages_text} must be strictly followed - if you cannot fit content into this length, IMMEDIATELY start concluding and do NOT add more slides
 
 STRUCTURE:
 - Title slide with "BGSW Market Research Team (BGSW/BDO)" as author
@@ -121,21 +114,28 @@ STRICT LUALATEX COMPILATION REQUIREMENTS (BACKEND COMPATIBILITY):
 - Return ONLY valid LaTeX code, no markdown, no explanations'''
 
 
-def generic_report_prompt(prompt_text: str, pages: Optional[int] = None) -> str:
+
+def generic_report_prompt(prompt_text: str, pages: int, region: str, time_period: str ) -> str:
     """Generic mode report prompt (uses bosch_logo.png and bgsw_font.ttf)"""
-    pages_text = _pages_text(pages, "report")
+    pages_text = pages
+    region_text = region
+    time_period_text = time_period
     return f'''"{prompt_text}"
 
 GENERIC MARKET RESEARCH REPORT - LATEX GENERATION
 
+🚨 CRITICAL REQUIREMENTS - MUST BE STRICTLY FOLLOWED:
+1. LENGTH:  {pages_text} pages - must be strictly near this target - if you cannot fit content into this length, IMMEDIATELY start concluding and do NOT add more pages
+2. GEOGRAPHIC FOCUS: {region_text} - ALL data, examples, and analysis MUST be specific to this region
+3. TIME PERIOD: {time_period_text} - ALL data and analysis MUST cover this specific time period ONLY
+
+Generate a COMPLETE, ERROR-FREE, lualatex-compatible LaTeX report with:
+
 🚨 ABSOLUTE LENGTH LIMITS (NON-NEGOTIABLE):
-- Maximum output: 16000 tokens (YOU WILL BE CUT OFF if you exceed this)
-- Target: {pages_text}
 - MAXIMUM 8 SECTIONS (Introduction + 6 content sections + Conclusion)
 - 🚫 ABSOLUTELY NO TikZ, pgfplots, or \\begin{{tikzpicture}} - FORBIDDEN - causes truncation
 - 🚫 ABSOLUTELY NO \\begin{{axis}} or \\addplot commands - use TABLES only
 - Charts: Use table data ONLY - backend will generate PNG charts from tables
-- When you reach 12000 tokens (~75%), IMMEDIATELY begin conclusion
 - MANDATORY: Reserve final 500 tokens for proper closure with \\end{{document}}
 
 ⚠️ TOKEN MONITORING CHECKPOINTS:
@@ -175,6 +175,7 @@ TITLE PAGE FORMAT:
 - At the BOTTOM of title page:
   Prepared By: BGSW Market Research Team
   Author: BGSW/BDO
+  generated on today's date
 
 LOGO USAGE:
 - Use ONLY "bgsw_logo.png" for ALL Bosch logos (title page, headers, footers)
@@ -273,11 +274,32 @@ STRICT LUALATEX COMPILATION REQUIREMENTS (BACKEND COMPATIBILITY):
 - Return ONLY production-ready LaTeX code, no markdown, no explanations'''
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # ==================== COMPANY MODE PROMPTS ====================
 
-def company_presentation_prompt(prompt_text: str, company_name: str, pages: Optional[int] = None) -> str:
+def company_presentation_prompt(prompt_text: str, company_name: str, pages: int) -> str:
     """Company mode presentation prompt (uses company-specific logo and font)"""
-    pages_text = _pages_text(pages, "presentation")
+    pages_text = pages
     company_logo_file = f"{company_name.replace(' ', '_').lower()}_logo.png"
     company_font_file = f"{company_name.replace(' ', '_').lower()}_font.ttf"
     
@@ -308,7 +330,6 @@ STRUCTURE:
 - Title slide with "{company_name} Research Team" as author
 - Table of Contents
 - Content slides (NO EMPTY SLIDES)
-- References slide
 
 CRITICAL LOGO AND BRANDING:
 - Use ONLY "{company_logo_file}" throughout the entire presentation
@@ -386,9 +407,13 @@ STRICT LUALATEX COMPILATION REQUIREMENTS (BACKEND COMPATIBILITY):
 - Return ONLY valid LaTeX code, no markdown, no explanations'''
 
 
-def company_report_prompt(prompt_text: str, company_name: str, pages: Optional[int] = None) -> str:
+
+
+
+
+def company_report_prompt(prompt_text: str, company_name: str, pages: int) -> str:
     """Company mode report prompt (uses company-specific logo and font)"""
-    pages_text = _pages_text(pages, "report")
+    pages_text = pages
     company_logo_file = f"{company_name.replace(' ', '_').lower()}_logo.png"
     company_font_file = f"{company_name.replace(' ', '_').lower()}_font.ttf"
     
@@ -436,9 +461,8 @@ DOCUMENT STRUCTURE:
 - Executive Summary focused on {company_name}
 - Main content sections (comprehensive {company_name} analysis)
 - Charts and Graphs sections
-- {company_name} STRATEGY-FIRST ANALYSIS (5W1H Framework) - MANDATORY SECTION
 - {company_name} Strategy & Outlook section
-- References section
+- {company_name} STRATEGY-FIRST ANALYSIS (5W1H Framework) - MANDATORY SECTION
 
 TITLE PAGE FORMAT:
 - Document title: "{company_name} Market Analysis Report" at top
