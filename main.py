@@ -23,10 +23,10 @@ app.add_middleware(
 
 # Import all endpoints and include their routers
 import marketintel_endpoints
-# from agents import orchestrator
 
 app.include_router(marketintel_endpoints.router)
-app.include_router(orchestrator.router)
+
+
 
 
 @app.get("/")
