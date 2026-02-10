@@ -10,18 +10,178 @@ from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field ,conint
 
 from company_data_constants import get_company_data
-from lualatex_compiler import app
 import lualatex_compiler
 
 log = logging.getLogger("market-intelligence-backend")
 
+router = APIRouter()
+
 # Load environment variables
 load_dotenv()
+
+
+# ============================================================================
+# Page-to-Token Mapping (for reports)
+# ============================================================================
+
+# Interpolates max_tokens based on num_pages using known anchor points.
+# Empirical: 5000 tokens ⇒ ~11 pages, so ~450 tokens/page of content
+# Anchor points:  10 pages → 4500,  20 pages → 8500,  30 pages → 12500
+_TOKEN_ANCHORS = [(10, 4500), (20, 8500), (30, 12500)]
+
+
+def pages_to_max_tokens(num_pages: int) -> int:
+    """
+    Map page count to an appropriate max_tokens value for report generation.
+    Uses linear interpolation between anchor points and clamps at boundaries.
+    """
+    if num_pages <= _TOKEN_ANCHORS[0][0]:
+        return _TOKEN_ANCHORS[0][1]
+    if num_pages >= _TOKEN_ANCHORS[-1][0]:
+        # Extrapolate linearly beyond 30 pages
+        p1, t1 = _TOKEN_ANCHORS[-2]
+        p2, t2 = _TOKEN_ANCHORS[-1]
+        slope = (t2 - t1) / (p2 - p1)
+        return int(t2 + slope * (num_pages - p2))
+    # Interpolate between the two surrounding anchors
+    for i in range(len(_TOKEN_ANCHORS) - 1):
+        p1, t1 = _TOKEN_ANCHORS[i]
+        p2, t2 = _TOKEN_ANCHORS[i + 1]
+        if p1 <= num_pages <= p2:
+            ratio = (num_pages - p1) / (p2 - p1)
+            return int(t1 + ratio * (t2 - t1))
+    return 16000  # fallback
+
+
+def _ensure_latex_complete(latex: str) -> str:
+    """Backward-compatible alias — delegates to the full sanitizer."""
+    return _sanitize_latex(latex)
+
+
+def _sanitize_latex(latex: str) -> str:
+    """
+    Comprehensive pre-compilation sanitizer for Claude-generated LaTeX.
+
+    Fixes every known failure pattern so that the code passed to
+    ``lualatex_compiler.process_latex`` / ``compile_latex_to_pdf`` is
+    always compilable.
+
+    Fixes applied (in order):
+      1. Strip markdown code fences (```latex … ```)
+      2. Remove packages that crash lualatex (inputenc, fontenc, lmodern, babel)
+      3. Convert \\href{url}{text} → \\url{url}  (\\href crashes without hyperref loaded properly)
+      4. Remove \\title{}, \\author{}, \\date{}, \\maketitle (cause blank first page)
+      5. Strip .png / .jpg / .pdf extensions from \\includegraphics (lualatex base-name convention)
+      6. Inject \\setlength{\\headheight}{40pt} if fancyhdr is used but headheight is missing
+      7. Fix commas inside 4-digit years  (2,024 → 2024)
+      8. Balance unclosed braces
+      9. Close unclosed environments
+     10. Guarantee \\end{document} is the last meaningful line
+    """
+    import re
+
+    text = latex.strip()
+
+    # ── 1. Strip markdown code fences ──────────────────────────────────────
+    #    Claude sometimes wraps output in ```latex … ``` or ```tex … ```
+    text = re.sub(r"^```[a-zA-Z]*\s*\n", "", text)     # opening fence
+    text = re.sub(r"\n?```\s*$", "", text)              # closing fence
+    text = text.strip()
+
+    # ── 2. Remove forbidden packages ───────────────────────────────────────
+    forbidden_pkgs = [
+        r"\\usepackage(?:\[[^\]]*\])?\{inputenc\}",
+        r"\\usepackage(?:\[[^\]]*\])?\{fontenc\}",
+        r"\\usepackage(?:\[[^\]]*\])?\{lmodern\}",
+        r"\\usepackage(?:\[[^\]]*\])?\{babel\}",
+    ]
+    for pat in forbidden_pkgs:
+        text = re.sub(pat, r"% (removed — incompatible with lualatex)", text)
+
+    # ── 3. Convert \href → \url ────────────────────────────────────────────
+    #    \href{URL}{display text}  →  \url{URL}
+    text = re.sub(
+        r"\\href\{([^}]*)\}\{[^}]*\}",
+        r"\\url{\1}",
+        text,
+    )
+    # Also fix bare broken \href{url  (no closing brace / no display arg)
+    text = re.sub(r"\\href\{([^}]*?)(?:\}?)$", r"\\url{\1}", text, flags=re.MULTILINE)
+
+    # ── 4. Remove \title / \author / \date / \maketitle ────────────────────
+    #    These cause a blank first page when combined with titlepage env.
+    text = re.sub(r"\\title\{[^}]*\}\s*\n?", "", text)
+    text = re.sub(r"\\author\{[^}]*\}\s*\n?", "", text)
+    text = re.sub(r"\\date\{[^}]*\}\s*\n?", "", text)
+    text = re.sub(r"\\maketitle\s*\n?", "", text)
+
+    # ── 5. Strip image extensions (.png, .jpg, .pdf) ──────────────────────
+    text = re.sub(
+        r"(\\includegraphics(?:\[[^\]]*\])?\{[^}]+)\.(png|jpg|jpeg|pdf)\}",
+        r"\1}",
+        text,
+    )
+
+    # ── 6. Inject headheight if fancyhdr loaded but not set ────────────────
+    if r"\usepackage{fancyhdr}" in text or r"\usepackage[" in text and "fancyhdr" in text:
+        if r"\setlength{\headheight}" not in text:
+            # Insert right after \usepackage{geometry...} or after \usepackage{fancyhdr}
+            anchor = re.search(r"(\\usepackage(?:\[[^\]]*\])?\{geometry\}[^\n]*\n)", text)
+            if anchor:
+                text = text[:anchor.end()] + "\\setlength{\\headheight}{40pt}\n" + text[anchor.end():]
+            else:
+                anchor2 = re.search(r"(\\usepackage(?:\[[^\]]*\])?\{fancyhdr\}[^\n]*\n)", text)
+                if anchor2:
+                    text = text[:anchor2.end()] + "\\setlength{\\headheight}{40pt}\n" + text[anchor2.end():]
+
+    # ── 7. Fix comma-separated years (2,024 → 2024, etc.) ─────────────────
+    text = re.sub(r"\b(\d),(\d{3})\b", r"\1\2", text)
+
+    # ── 8 & 9 & 10. Completeness — braces, environments, \end{document} ──
+    if "\\end{document}" in text:
+        return text                        # already complete — done
+
+    log.warning("⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing.")
+
+    # Trim back to last complete line (avoid mid-command splice)
+    last_nl = text.rfind("\n")
+    if last_nl > len(text) * 0.8:
+        text = text[:last_nl]
+
+    # Balance unclosed braces
+    open_braces = 0
+    for ch in text:
+        if ch == '{':
+            open_braces += 1
+        elif ch == '}':
+            open_braces -= 1
+    brace_fix = ""
+    if open_braces > 0:
+        brace_fix = "}" * open_braces
+        log.warning("⚠️  Fixing %d unclosed brace(s) in truncated LaTeX.", open_braces)
+
+    # Close unclosed environments
+    open_envs: list[str] = []
+    for m in re.finditer(r"\\begin\{(\w+)\}", text):
+        open_envs.append(m.group(1))
+    for m in re.finditer(r"\\end\{(\w+)\}", text):
+        env = m.group(1)
+        if env in open_envs:
+            open_envs.remove(env)
+
+    closing = "\n" + brace_fix + "\n"
+    for env in reversed(open_envs):
+        if env == "document":
+            continue
+        closing += f"\\end{{{env}}}\n"
+    closing += "\\end{document}\n"
+
+    return text + closing
 
 
 # ============================================================================
@@ -50,8 +210,6 @@ class CompanyCodeGenerateRequest(BaseModel):
     company_name: str = Field(..., description="Company name for branding")
     num_pages: int = Field(..., description="Number of pages/slides")
     output_type: Literal["report", "presentation"] = Field(..., description="Type of output to generate")
-    max_tokens: Optional[int] = Field(16000, description="Maximum tokens for LaTeX generation")
-    temperature: Optional[float] = Field(0.3, description="Temperature for generation (lower for code)")
 
 
 class GenericCodeGenerateRequest(BaseModel):
@@ -61,8 +219,7 @@ class GenericCodeGenerateRequest(BaseModel):
     num_pages: conint(gt=0) = Field(..., description="Number of pages/slides")
     region: Optional[str] = Field(..., description="Geographic region")
     time_period: Optional[str] = Field(..., description="Time period")
-    max_tokens: Optional[int] = Field(16000, description="Maximum tokens for LaTeX generation")
-    temperature: Optional[float] = Field(0.3, description="Temperature for generation (lower for code)")
+
 
 
 # ============================================================================
@@ -198,9 +355,12 @@ async def _call_claude(
         raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
 
 
-    
-@app.post("/buildprompt")
-async def prompt_build(prompt: str):
+
+
+# FastAPI endpoints     
+
+@router.post("/buildprompt")
+async def prompt_build(request: PromptBuildRequest):
     """
     Expand a brief prompt into a clear, professional prompt.
     
@@ -218,7 +378,7 @@ async def prompt_build(prompt: str):
     )
 
     expanded = await _call_claude(
-        prompt=prompt,
+        prompt=request.prompt,
         system_prompt=system_prompt,
         max_tokens=500,
         temperature=0.7,
@@ -227,7 +387,7 @@ async def prompt_build(prompt: str):
     return expanded
 
 
-@app.post("/buildpromptwithdata")
+@router.post("/buildpromptwithdata")
 async def prompt_build_with_data(request: PromptBuildWithDataRequest):
     """
     Expand a user's prompt with company-specific data context.
@@ -294,7 +454,7 @@ async def prompt_build_with_data(request: PromptBuildWithDataRequest):
 
 
 
-@app.post("/codegen-generic")
+@router.post("/codegen-generic")
 async def code_generate_generic(request: GenericCodeGenerateRequest):
     """
     Generate LaTeX code and compile to PDF using GENERIC report/presentation templates.
@@ -318,29 +478,47 @@ async def code_generate_generic(request: GenericCodeGenerateRequest):
         template_prompt = generic_report_prompt(request.prompt, request.num_pages,request.region, request.time_period)
         page_type = "pages"
     
-    # Create strict system prompt with page count enforcement
-    page_instruction = f"CRITICAL: You MUST generate EXACTLY {request.num_pages} {page_type}. NOT MORE, NOT LESS." if request.num_pages else ""
+    # Compute max_tokens: for reports, derive from page count; for presentations, use request value
+    if request.output_type == "report":
+        effective_max_tokens = pages_to_max_tokens(request.num_pages)
+    else:
+        effective_max_tokens = 8000
     
+    # Token budget per page to enforce strict page count
+    tokens_per_page = effective_max_tokens // request.num_pages if request.num_pages else 800
+    
+    # Create strict system prompt with page count enforcement
     system_prompt = f"""You are an expert LuaLaTeX developer. Generate complete, error-free LuaLaTeX code.
 
-{page_instruction}
+PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
+- You MUST generate EXACTLY {request.num_pages} {page_type} of CONTENT (excluding title page and ToC)
+- Budget: ~{tokens_per_page} tokens per {page_type[:-1]}. Do NOT exceed this.
+- Count your pages as you write. After page {request.num_pages}, STOP and close the document.
+- When you reach page {max(1, request.num_pages - 1)}, begin your final section/conclusion.
 
 STRICT REQUIREMENTS:
 - Generate COMPLETE LaTeX document that compiles without errors
-- MUST end with \\end{{document}} - NO truncated output
-- If generating {request.num_pages} {page_type}, structure content to fit EXACTLY that count
+- MUST end with \\end{{document}} — NO truncated output
+- Add \\setlength{{\\headheight}}{{40pt}} after geometry package to prevent fancyhdr warnings
 - Balance content distribution across all {page_type}
-- Do NOT exceed or fall short of the specified {page_type} count
-- Quality over quantity - concise, professional content that fits the page limit"""
+- Quality over quantity — concise, professional content that fits the page limit
+
+TITLE PAGE (CRITICAL — NO blank first page):
+- Do NOT use \\title{{}}, \\author{{}}, \\date{{}}, or \\maketitle — they create blank pages
+- Immediately after \\begin{{document}}, write \\begin{{titlepage}} with visible content
+- The very first PDF page must show the title, logo, and author info — NEVER a blank page"""
     
     # Generate LaTeX code using Claude
-    log.info(f"Calling Claude to generate LaTeX code for EXACTLY {request.num_pages} {page_type}")
+    log.info(f"Calling Claude to generate LaTeX code for EXACTLY {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
     latex_code = await _call_claude(
         prompt=template_prompt,
         system_prompt=system_prompt,
-        max_tokens=request.max_tokens,
-        temperature=request.temperature,
+        max_tokens=effective_max_tokens,
+        temperature=0.3,
     )
+
+    # Safety net: guarantee \end{document} is present
+    latex_code = _ensure_latex_complete(latex_code)
     
     # Process and compile LaTeX to PDF
     log.info("Processing and compiling LaTeX to PDF")
@@ -387,7 +565,7 @@ STRICT REQUIREMENTS:
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
-@app.post("/codegen-company")
+@router.post("/codegen-company")
 async def code_generate_company(request: CompanyCodeGenerateRequest):
     """
     Generate LaTeX code and compile to PDF using COMPANY-SPECIFIC report/presentation templates.
@@ -416,29 +594,47 @@ async def code_generate_company(request: CompanyCodeGenerateRequest):
         )
         page_type = "pages"
     
-    # Create strict system prompt with page count enforcement
-    page_instruction = f"CRITICAL: You MUST generate EXACTLY {request.num_pages} {page_type}. under this range."
+    # Compute max_tokens: for reports, derive from page count; for presentations, use request value
+    if request.output_type == "report":
+        effective_max_tokens = pages_to_max_tokens(request.num_pages)
+    else:
+        effective_max_tokens = 8000
     
+    # Token budget per page to enforce strict page count
+    tokens_per_page = effective_max_tokens // request.num_pages if request.num_pages else 800
+    
+    # Create strict system prompt with page count enforcement
     system_prompt = f"""You are an expert LuaLaTeX developer. Generate complete, error-free LuaLaTeX code.
 
-{page_instruction}
+PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
+- You MUST generate EXACTLY {request.num_pages} {page_type} of CONTENT (excluding title page and ToC)
+- Budget: ~{tokens_per_page} tokens per {page_type[:-1]}. Do NOT exceed this.
+- Count your pages as you write. After page {request.num_pages}, STOP and close the document.
+- When you reach page {max(1, request.num_pages - 1)}, begin your final section/conclusion.
 
 STRICT REQUIREMENTS:
 - Generate COMPLETE LaTeX document that compiles without errors
-- MUST end with \\end{{document}} - NO truncated output
-- If generating {request.num_pages} {page_type}, structure content to fit EXACTLY that count
+- MUST end with \\end{{document}} — NO truncated output
+- Add \\setlength{{\\headheight}}{{40pt}} after geometry package to prevent fancyhdr warnings
 - Balance content distribution across all {page_type}
-- Do NOT exceed or fall short of the specified {page_type} count
-- Quality over quantity - concise, professional content that fits the page limit"""
+- Quality over quantity — concise, professional content that fits the page limit
+
+TITLE PAGE (CRITICAL — NO blank first page):
+- Do NOT use \\title{{}}, \\author{{}}, \\date{{}}, or \\maketitle — they create blank pages
+- Immediately after \\begin{{document}}, write \\begin{{titlepage}} with visible content
+- The very first PDF page must show the title, logo, and author info — NEVER a blank page"""
     
     # Generate LaTeX code using Claude
-    log.info(f"Calling Claude to generate LaTeX code for EXACTLY {request.num_pages} {page_type}")
+    log.info(f"Calling Claude to generate LaTeX code for EXACTLY {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
     latex_code = await _call_claude(
         prompt=template_prompt,
         system_prompt=system_prompt,
-        max_tokens=request.max_tokens,
-        temperature=request.temperature,
+        max_tokens=effective_max_tokens,
+        temperature=0.3,
     )
+
+    # Safety net: guarantee \end{document} is present
+    latex_code = _ensure_latex_complete(latex_code)
     
     # Process and compile LaTeX to PDF
     log.info("Processing and compiling LaTeX to PDF")
