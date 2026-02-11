@@ -1,0 +1,31 @@
+trigger:
+  branches:
+    include:
+      - f/retry-logic
+
+variables:
+  ACR_NAME: bdosaarthiacrdev
+  IMAGE_NAME: market_intel_dev
+  TAG: latest
+
+pool:
+  name: Saarthi-Pool
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Docker build and push to ACR"
+    inputs:
+      azureSubscription: "saarthi_service_connection"
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+
+        
+        echo "Logging in to ACR..."
+        az acr login --name $ACR_NAME
+
+        echo "Building Docker image..."
+        docker build -t $ACR_NAME.azurecr.io/$IMAGE_NAME:$TAG .
+
+        echo "Pushing image to ACR..."
+        docker push $ACR_NAME.azurecr.io/$IMAGE_NAME:$TAG
