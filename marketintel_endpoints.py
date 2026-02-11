@@ -196,7 +196,6 @@ class PromptBuildResponse(BaseModel):
     """Response model for /buildprompt endpoint"""
     expanded_prompt: str = Field(..., description="The professionally expanded prompt")
 
-
 class PromptBuildWithDataRequest(BaseModel):
     """Request model for /buildpromptwithdata endpoint"""
     prompt: str = Field(..., description="The user's brief prompt to expand")

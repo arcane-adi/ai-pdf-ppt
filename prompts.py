@@ -42,21 +42,29 @@ def _completeness_rules() -> str:
 
 
 def _chart_rules_table_only() -> str:
-    """Chart instructions for reports — tables only, backend auto-generates PNGs."""
-    return """CHARTS (TABLE-DATA ONLY — backend auto-generates chart PNGs):
-- NO TikZ, NO pgfplots, NO \\begin{tikzpicture}, NO \\begin{axis}, NO \\addplot
-- Provide chart data as \\begin{table}...\\end{table} with booktabs
-- Backend reads table data and auto-renders professional matplotlib charts
-- Include 3–5 data tables that the backend will convert to charts
-- Keep tables within page width; use professional booktabs formatting"""
+    """Chart instructions for reports — use TikZ and pgfplots for all visualizations."""
+    return """CHARTS & GRAPHS (USE TIKZ/PGFPLOTS EXCLUSIVELY):
+- USE TikZ and pgfplots libraries for ALL charts, graphs, and visualizations
+- Include \\usepackage{tikz} and \\usepackage{pgfplots} in preamble, then \\pgfplotsset{compat=1.18}
+- Create professional visualizations: bar charts, line graphs, pie charts, scatter plots, etc.
+- Use \\begin{tikzpicture}...\\end{tikzpicture} with \\begin{axis}...\\end{axis} for plots
+- Include 5–8 charts/graphs throughout the document to visualize key data and trends
+- Charts must fit within page width; use [width=0.9\\textwidth] or similar scaling
+- Add descriptive captions and labels to all axes and data series
+- Use colors strategically for clarity; include legends where appropriate"""
 
 
 def _chart_rules_presentation() -> str:
-    """Chart instructions for presentations — tables preferred, simple tikz ok."""
-    return """CHARTS:
-- Prefer data tables (booktabs) — backend auto-generates chart PNGs from table data
-- Simple TikZ/pgfplots allowed but keep minimal to avoid truncation
-- All charts must fit within slide width and be properly labeled"""
+    """Chart instructions for presentations — use TikZ and pgfplots for all visualizations."""
+    return """CHARTS & GRAPHS (USE TIKZ/PGFPLOTS EXCLUSIVELY):
+- USE TikZ and pgfplots libraries for ALL charts and visualizations
+- Include \\usepackage{tikz} and \\usepackage{pgfplots} in preamble, then \\pgfplotsset{compat=1.18}
+- Create impactful visualizations: bar charts, line graphs, pie charts, area charts, etc.
+- Use \\begin{tikzpicture}...\\end{tikzpicture} with \\begin{axis}...\\end{axis}
+- Include 3–5 charts per presentation to visualize key insights
+- Charts must fit within slide width and height; use appropriate scaling
+- Keep charts clean and readable on slides; use bold fonts and clear colors
+- Add legends and axis labels; ensure visibility from a distance"""
 
 
 def _content_rules() -> str:
