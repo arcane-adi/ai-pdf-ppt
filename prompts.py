@@ -59,7 +59,7 @@ def _chart_rules_presentation() -> str:
     return """CHARTS & GRAPHS (USE TIKZ/PGFPLOTS EXCLUSIVELY):
 - USE TikZ and pgfplots libraries for ALL charts and visualizations
 - Include \\usepackage{tikz} and \\usepackage{pgfplots} in preamble, then \\pgfplotsset{compat=1.18}
-- Create impactful visualizations: bar charts, line graphs, pie charts, area charts, etc.
+- Create impactful visualizations:bar charts, line graphs, pie charts, area charts, etc.
 - Use \\begin{tikzpicture}...\\end{tikzpicture} with \\begin{axis}...\\end{axis}
 - Include 3–5 charts per presentation to visualize key insights
 - Charts must fit within slide width and height; use appropriate scaling

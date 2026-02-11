@@ -1,0 +1,77 @@
+# Docker ignore patterns for optimized builds
+# ============================================================================
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+.venv/
+venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+*.bak
+
+# Backups
+backups/
+
+# Logs
+*.log
+logs/
+
+# Test files
+tests/
+test_*.py
+*_test.py
+
+# Documentation
+README.md
+docs/
+*.md
+
+# Azure DevOps
+.azuredevops/
+
+# Environment files (should be set via Azure Config)
+.env
+.env.local
+.env.*.local
+
+# Temporary files
+temp/
+tmp/
+outputs/
+*.pdf
+*.aux
+*.log
+*.out
+*.toc
+*.png
+*.jpg
+
+# UV lock file (dependency management)
+uv.lock
+
+# Python version file
+.python-version
