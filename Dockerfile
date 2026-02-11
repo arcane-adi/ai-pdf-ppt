@@ -77,6 +77,7 @@ COPY --chown=appuser:appuser marketintel_endpoints.py .
 COPY --chown=appuser:appuser prompts.py .
 COPY --chown=appuser:appuser company_data_constants.py .
 COPY --chown=appuser:appuser modana_apis.py .
+COPY --chown=appuser:appuser latex_retry_graph.py .
 
 # Switch to non-root user
 USER appuser
