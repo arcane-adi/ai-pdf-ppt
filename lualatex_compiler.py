@@ -597,7 +597,7 @@ def fix_microtype_for_pdflatex(latex: str) -> str:
 
 def add_logo_to_header(latex: str, logo_filename: str) -> str:
     """
-    Add Bosch logo to the header (top right corner) using fancyhdr.
+    Add bgsw logo to the header (top right corner) using fancyhdr.
     
     Args:
         latex: The LaTeX content
@@ -617,7 +617,7 @@ def add_logo_to_header(latex: str, logo_filename: str) -> str:
     
     # Prepare fancyhdr configuration
     header_config = f"""
-% Configure fancy header with Bosch logo
+% Configure fancy header with bgsw logo
 \\pagestyle{{fancy}}
 \\fancyhf{{}}
 \\fancyhead[R]{{\\includegraphics[height=1.5cm]{{{logo_filename}}}}}

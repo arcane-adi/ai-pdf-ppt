@@ -11,7 +11,7 @@ from typing import Optional
 # ==================== GENERIC MODE PROMPTS ====================
 
 def generic_presentation_prompt(prompt_text: str, pages: Optional[int] = None) -> str:
-    """Generic mode presentation prompt (uses bosch_logo.png and bgsw_font.ttf)"""
+    """Generic mode presentation prompt (uses bgsw_logo.png and bgsw_font.ttf)"""
     pages_text = pages
     return f'''"{prompt_text}"
 
@@ -41,8 +41,8 @@ FONT CONFIGURATION (MANDATORY - CRITICAL):
 - Must compile with lualatex without errors
 
 LOGO USAGE:
-- Use ONLY "bosch_logo.png" for ALL Bosch logos
-- Header right: Bosch logo (bosch_logo.png)
+- Use ONLY "bgsw_logo.png" for ALL bgsw logos
+- Header right: bgsw logo (bgsw_logo.png)
 - Header left: Shortened presentation title
 - Footer left: "BGSW/BDO"
 - Footer right: Slide number
@@ -105,18 +105,18 @@ STRICT LUALATEX COMPILATION REQUIREMENTS (BACKEND COMPATIBILITY):
 - FORBIDDEN packages: inputenc, fontenc, lmodern, babel (incompatible with lualatex)
 - Font loading: Use ONLY \\setmainfont{{bgsw_font.ttf}} with fontspec package
 - UTF-8 native support: No encoding packages needed, Unicode characters work directly
-- Image references: Use base filename WITHOUT extension in \\includegraphics (e.g., {{bosch_logo}} not {{bosch_logo.png}})
+- Image references: Use base filename WITHOUT extension in \\includegraphics (e.g., {{bgsw_logo}} not {{bgsw_logo.png}})
 - NO \\href commands: Use \\url{{}} ONLY for URLs and hyperlinks
 - ALL environments MUST be closed: Every \\begin must have matching \\end
 - Backend timeout: 800 seconds - keep documents reasonable in complexity
-- Backend provides: bgsw_font.ttf (font file) and bosch_logo.png (logo file) in compilation directory
+- Backend provides: bgsw_font.ttf (font file) and bgsw_logo.png (logo file) in compilation directory
 - Compilation mode: -interaction=nonstopmode (will attempt to generate PDF despite warnings)
 - Return ONLY valid LaTeX code, no markdown, no explanations'''
 
 
 
 def generic_report_prompt(prompt_text: str, pages: int, region: str, time_period: str ) -> str:
-    """Generic mode report prompt (uses bosch_logo.png and bgsw_font.ttf)"""
+    """Generic mode report prompt (uses bgsw_logo.png and bgsw_font.ttf)"""
     pages_text = pages
     region_text = region
     time_period_text = time_period
@@ -170,15 +170,15 @@ DOCUMENT STRUCTURE:
 
 TITLE PAGE FORMAT:
 - Document title at top
-- Bosch logo using \\includegraphics[width=4cm]{{bosch_logo.png}}
+- bgsw logo using \\includegraphics[width=4cm]{{bgsw_logo.png}}
 - At the BOTTOM of title page:
   Prepared By: BGSW Market Research Team
   Author: BGSW/BDO
   generated on today's date
 
 LOGO USAGE:
-- Use ONLY "bgsw_logo.png" for ALL Bosch logos (title page, headers, footers)
-- Header right: Bosch logo (bgsw_logo.png)
+- Use ONLY "bgsw_logo.png" for ALL bgsw logos (title page, headers, footers)
+- Header right: bgsw logo (bgsw_logo.png)
 - Header left: Shortened report title
 - Footer left: "BGSW/BDO"
 - Footer right: Page number
@@ -263,12 +263,12 @@ STRICT LUALATEX COMPILATION REQUIREMENTS (BACKEND COMPATIBILITY):
 - FORBIDDEN packages: inputenc, fontenc, lmodern, babel (incompatible with lualatex)
 - Font loading: Use ONLY \\setmainfont{{bgsw_font.ttf}} with fontspec package
 - UTF-8 native support: No encoding packages needed, Unicode characters work directly
-- Image references: Use base filename WITHOUT extension in \\includegraphics (e.g., {{bosch_logo}} not {{bosch_logo.png}})
+- Image references: Use base filename WITHOUT extension in \\includegraphics (e.g., {{bgsw_logo}} not {{bgsw_logo.png}})
 - NO \\href commands: Use \\url{{}} ONLY for URLs and hyperlinks
 - ALL environments MUST be closed: Every \\begin must have matching \\end
 - TikZ/pgfplots: Keep simple, avoid complex nested structures that may cause truncation
 - Backend timeout: 800 seconds - keep documents reasonable in complexity
-- Backend provides: bgsw_font.ttf (font file) and bosch_logo.png (logo file) in compilation directory
+- Backend provides: bgsw_font.ttf (font file) and bgsw_logo.png (logo file) in compilation directory
 - Compilation mode: -interaction=nonstopmode (will attempt to generate PDF despite warnings)
 - Return ONLY production-ready LaTeX code, no markdown, no explanations'''
 
@@ -472,7 +472,7 @@ TITLE PAGE FORMAT:
 
 CRITICAL LOGO AND BRANDING:
 - Use ONLY "{company_logo_file}" throughout the entire report
-- NO other logos (no Bosch, no BGSW logos)
+- NO other logos (no bgsw, no BGSW logos)
 - Title page: {company_name} logo using \\includegraphics[width=4cm]{{{company_logo_file}}}
 - Header right: {company_name} logo using \\includegraphics[height=1cm]{{{company_logo_file}}}
 - Header left: Shortened report title

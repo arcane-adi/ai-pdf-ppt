@@ -507,61 +507,59 @@ TITLE PAGE (CRITICAL — NO blank first page):
 - Immediately after \\begin{{document}}, write \\begin{{titlepage}} with visible content
 - The very first PDF page must show the title, logo, and author info — NEVER a blank page"""
     
-    # Generate LaTeX code using Claude
-    log.info(f"Calling Claude to generate LaTeX code for EXACTLY {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
-    latex_code = await _call_claude(
-        prompt=template_prompt,
-        system_prompt=system_prompt,
-        max_tokens=effective_max_tokens,
-        temperature=0.3,
-    )
+    # Run LaTeX generation pipeline with LangGraph retry logic
+    from latex_retry_graph import latex_pipeline
 
-    # Safety net: guarantee \end{document} is present
-    latex_code = _ensure_latex_complete(latex_code)
-    
-    # Process and compile LaTeX to PDF
-    log.info("Processing and compiling LaTeX to PDF")
-    work_dir = None
+    log.info(f"Starting LaTeX retry pipeline for {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
+
+    initial_state = {
+        "original_prompt": template_prompt,
+        "system_prompt": system_prompt,
+        "max_tokens": effective_max_tokens,
+        "temperature": 0.3,
+        "latex_code": "",
+        "sanitized_latex": "",
+        "pdf_bytes": b"",
+        "charts_generated": 0,
+        "attempt": 1,
+        "max_attempts": 3,
+        "was_truncated": False,
+        "error_type": "none",
+        "error_details": "",
+        "status": "pending",
+    }
+
     try:
-        work_dir = tempfile.mkdtemp()
-        log.info(f"Processing LaTeX in work_dir: {work_dir}")
-        
-        # Process LaTeX (handle placeholders, charts, etc.)
-        modified_latex, charts_generated = lualatex_compiler.process_latex(latex_code, work_dir)
-        log.info(f"LaTeX processing complete, {charts_generated} charts generated")
-        
-        # Compile to PDF using lualatex
-        output_pdf = os.path.join(work_dir, "output.pdf")
-        lualatex_compiler.compile_latex_to_pdf(modified_latex, output_pdf, work_dir)
-        
-        # Read PDF file
-        with open(output_pdf, "rb") as f:
-            pdf_content = f.read()
-        
-        log.info(f"Successfully generated PDF ({len(pdf_content)} bytes)")
-        
-        # Return PDF as response
+        result = await latex_pipeline.ainvoke(initial_state)
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.exception("LaTeX pipeline error")
+        raise HTTPException(status_code=500, detail=f"LaTeX pipeline error: {str(e)}")
+
+    if result["status"] == "success":
+        log.info(
+            f"Pipeline succeeded on attempt {result['attempt']} "
+            f"({len(result['pdf_bytes'])} bytes, {result['charts_generated']} charts)"
+        )
         return Response(
-            content=pdf_content,
+            content=result["pdf_bytes"],
             media_type="application/pdf",
             headers={
                 "Content-Disposition": f"attachment; filename={request.output_type}.pdf",
-                "Content-Length": str(len(pdf_content)),
-                "X-Latex-Length": str(len(latex_code)),
-                "X-Charts-Generated": str(charts_generated)
+                "Content-Length": str(len(result["pdf_bytes"])),
+                "X-Charts-Generated": str(result["charts_generated"]),
+                "X-Pipeline-Attempts": str(result["attempt"]),
             }
         )
-    
-    except RuntimeError as e:
-        log.exception("Lualatex compilation error")
-        raise HTTPException(status_code=500, detail=f"Lualatex compilation failed: {str(e)}")
-    except Exception as e:
-        log.exception("Error processing Lualatex")
-        raise HTTPException(status_code=500, detail=f"Error processing Lualatex: {str(e)}")
-    
-    finally:
-        if work_dir:
-            shutil.rmtree(work_dir, ignore_errors=True)
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"LaTeX generation failed after {result['attempt']} attempts: "
+                f"{result['error_details'][:500]}"
+            ),
+        )
 
 
 @router.post("/codegen-company")
@@ -623,58 +621,59 @@ TITLE PAGE (CRITICAL — NO blank first page):
 - Immediately after \\begin{{document}}, write \\begin{{titlepage}} with visible content
 - The very first PDF page must show the title, logo, and author info — NEVER a blank page"""
     
-    # Generate LaTeX code using Claude
-    log.info(f"Calling Claude to generate LaTeX code for EXACTLY {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
-    latex_code = await _call_claude(
-        prompt=template_prompt,
-        system_prompt=system_prompt,
-        max_tokens=effective_max_tokens,
-        temperature=0.3,
+    # Run LaTeX generation pipeline with LangGraph retry logic
+    from latex_retry_graph import latex_pipeline
+
+    log.info(
+        f"Starting LaTeX retry pipeline for {request.company_name} "
+        f"{request.output_type} — {request.num_pages} {page_type} (max_tokens={effective_max_tokens})"
     )
 
-    # Safety net: guarantee \end{document} is present
-    latex_code = _ensure_latex_complete(latex_code)
-    
-    # Process and compile LaTeX to PDF
-    log.info("Processing and compiling LaTeX to PDF")
-    work_dir = None
+    initial_state = {
+        "original_prompt": template_prompt,
+        "system_prompt": system_prompt,
+        "max_tokens": effective_max_tokens,
+        "temperature": 0.3,
+        "latex_code": "",
+        "sanitized_latex": "",
+        "pdf_bytes": b"",
+        "charts_generated": 0,
+        "attempt": 1,
+        "max_attempts": 3,
+        "was_truncated": False,
+        "error_type": "none",
+        "error_details": "",
+        "status": "pending",
+    }
+
     try:
-        work_dir = tempfile.mkdtemp()
-        log.info(f"Processing LaTeX in work_dir: {work_dir}")
-        
-        # Process LaTeX (handle placeholders, charts, etc.)
-        modified_latex, charts_generated = lualatex_compiler.process_latex(latex_code, work_dir)
-        log.info(f"LaTeX processing complete, {charts_generated} charts generated")
-        
-        # Compile to PDF using lualatex
-        output_pdf = os.path.join(work_dir, "output.pdf")
-        lualatex_compiler.compile_latex_to_pdf(modified_latex, output_pdf, work_dir)
-        
-        # Read PDF file
-        with open(output_pdf, "rb") as f:
-            pdf_content = f.read()
-        
-        log.info(f"Successfully generated PDF ({len(pdf_content)} bytes)")
-        
-        # Return PDF as response
+        result = await latex_pipeline.ainvoke(initial_state)
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.exception("LaTeX pipeline error")
+        raise HTTPException(status_code=500, detail=f"LaTeX pipeline error: {str(e)}")
+
+    if result["status"] == "success":
+        log.info(
+            f"Pipeline succeeded on attempt {result['attempt']} "
+            f"({len(result['pdf_bytes'])} bytes, {result['charts_generated']} charts)"
+        )
         return Response(
-            content=pdf_content,
+            content=result["pdf_bytes"],
             media_type="application/pdf",
             headers={
                 "Content-Disposition": f"attachment; filename={request.company_name}_{request.output_type}.pdf",
-                "Content-Length": str(len(pdf_content)),
-                "X-Latex-Length": str(len(latex_code)),
-                "X-Charts-Generated": str(charts_generated)
+                "Content-Length": str(len(result["pdf_bytes"])),
+                "X-Charts-Generated": str(result["charts_generated"]),
+                "X-Pipeline-Attempts": str(result["attempt"]),
             }
         )
-    
-    except RuntimeError as e:
-        log.exception("Lualatex compilation error")
-        raise HTTPException(status_code=500, detail=f"Lualatex compilation failed: {str(e)}")
-    except Exception as e:
-        log.exception("Error processing Lualatex")
-        raise HTTPException(status_code=500, detail=f"Error processing Lualatex: {str(e)}")
-    
-    finally:
-        if work_dir:
-            shutil.rmtree(work_dir, ignore_errors=True)
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"LaTeX generation failed after {result['attempt']} attempts: "
+                f"{result['error_details'][:500]}"
+            ),
+        )

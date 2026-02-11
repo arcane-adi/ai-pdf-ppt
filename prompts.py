@@ -127,8 +127,8 @@ BRANDING:
 
 
 def generic_report_prompt(prompt_text: str, pages: int, region: str, time_period: str) -> str:
-    """Generic mode report prompt (uses bosch_logo.png and bgsw_font.ttf)."""
-    rules = _lualatex_rules("bgsw_font.ttf", "bosch_logo.png",
+    """Generic mode report prompt (uses bgsw_logo.png and bgsw_font.ttf)."""
+    rules = _lualatex_rules("bgsw_font.ttf", "bgsw_logo.png",
                             "\\\\documentclass[12pt,a4paper]{article}")
     charts = _chart_rules_table_only()
     content = _content_rules()
@@ -150,7 +150,7 @@ DOCUMENT STRUCTURE:
 - TITLE PAGE (must be the FIRST visible page — NO blank page before it):
   * Do NOT use \\title{{}}, \\author{{}}, \\date{{}}, or \\maketitle
   * Immediately after \\begin{{document}}, write \\begin{{titlepage}}
-  * Inside titlepage: title at top, \\includegraphics[width=4cm]{{bosch_logo}}, bottom: "Prepared By: BGSW Market Research Team / BGSW/BDO" + today's date
+  * Inside titlepage: title at top, \\includegraphics[width=4cm]{{bgsw_logo}}, bottom: "Prepared By: BGSW Market Research Team / BGSW/BDO" + today's date
   * Close with \\end{{titlepage}} — then ToC follows on the next page
 - Table of Contents, List of Figures, List of Tables
 - Executive Summary
@@ -249,7 +249,7 @@ DOCUMENT STRUCTURE:
 - {w5h1}
 
 
-BRANDING (use ONLY {logo} — NO Bosch/BGSW logos):
+BRANDING (use ONLY {logo} — NO bgsw/BGSW logos):
 - Title page + header-right: {company_name} logo
 - Header-left: shortened title | Footer-left: "{company_name} Research Team" | Footer-right: page number
 - Horizontal separator lines in header/footer
