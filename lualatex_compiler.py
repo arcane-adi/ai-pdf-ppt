@@ -540,6 +540,8 @@ def ensure_lualatex_compatibility(latex: str) -> str:
         ("multirow", r"\usepackage{multirow}"),
         ("enumitem", r"\usepackage{enumitem}"),
         ("fancyhdr", r"\usepackage{fancyhdr}"),
+        ("url", r"\usepackage{url}"),  # For \url{} command
+        ("hyperref", r"\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue]{hyperref}"),  # Clickable links
     ]
     
     for pkg_name, pkg_line in essential_packages:

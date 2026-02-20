@@ -8,8 +8,9 @@ Three parallel generation tasks run inside a single fan-out node:
 
 After all three complete, a **merge** node:
   • Injects the strategy section right before \\end{document}
-  • Adds biblatex preamble + \\printbibliography
-  • The .bib file is written into the work-dir at compile time
+  • Parses BibTeX entries and builds a self-contained \\begin{thebibliography}
+    block (no biber/biblatex package required — works everywhere)
+  • Adds \\addcontentsline{toc}{section}{References} for ToC inclusion
 
 Then the familiar  sanitize → compile → evaluate → retry  loop runs.
 
@@ -111,6 +112,154 @@ def _sanitize_strategy(raw: str) -> str:
     return text.strip()
 
 
+def _parse_bib_entries(bib_content: str) -> list[dict]:
+    """Parse BibTeX content into a list of {type, key, author, title, …} dicts."""
+    entries: list[dict] = []
+    text = bib_content.strip()
+    i = 0
+    while i < len(text):
+        at_pos = text.find("@", i)
+        if at_pos == -1:
+            break
+        type_match = re.match(r"@(\w+)\s*\{", text[at_pos:])
+        if not type_match:
+            i = at_pos + 1
+            continue
+        entry_type = type_match.group(1).lower()
+        brace_start = at_pos + type_match.end() - 1
+        depth, j = 1, brace_start + 1
+        while j < len(text) and depth > 0:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            i = at_pos + 1
+            continue
+        body = text[brace_start + 1 : j - 1].strip()
+        comma = body.find(",")
+        if comma == -1:
+            i = j
+            continue
+        key = body[:comma].strip()
+        fields_text = body[comma + 1 :]
+        entry: dict = {"type": entry_type, "key": key}
+        field_re = re.compile(r"(\w+)\s*=\s*")
+        pos = 0
+        while pos < len(fields_text):
+            fm = field_re.match(fields_text, pos)
+            if not fm:
+                pos += 1
+                continue
+            fname = fm.group(1).lower()
+            vs = fm.end()
+            if vs < len(fields_text) and fields_text[vs] == "{":
+                d, k = 1, vs + 1
+                while k < len(fields_text) and d > 0:
+                    if fields_text[k] == "{":
+                        d += 1
+                    elif fields_text[k] == "}":
+                        d -= 1
+                    k += 1
+                value = fields_text[vs + 1 : k - 1]
+                pos = k
+            elif vs < len(fields_text) and fields_text[vs] == '"':
+                cq = fields_text.find('"', vs + 1)
+                if cq == -1:
+                    pos = vs + 1
+                    continue
+                value = fields_text[vs + 1 : cq]
+                pos = cq + 1
+            else:
+                ev = fields_text.find(",", vs)
+                if ev == -1:
+                    ev = len(fields_text)
+                value = fields_text[vs:ev].strip()
+                pos = ev
+            entry[fname] = value.strip()
+            while pos < len(fields_text) and fields_text[pos] in " \t\n\r,":
+                pos += 1
+        entries.append(entry)
+        i = j
+    return entries
+
+
+def _format_bib_as_bibitem(entry: dict) -> str:
+    """Format one parsed BibTeX entry as a LaTeX ``\\bibitem`` line.
+
+    Output style (matches user requirement)::
+
+        Author. (Year). Title. Retrieved from \\url{URL}
+    """
+    author = entry.get("author", "Unknown Author")
+    title = entry.get("title", "Untitled")
+    year = entry.get("year", "n.d.")
+
+    # ── Author. (Year). Title. ────────────────────────────────────────────
+    parts: list[str] = [f"{author}. ({year}). {title}."]
+
+    # ── Venue / publisher (optional middle portion) ───────────────────────
+    venue_parts: list[str] = []
+    if "journal" in entry:
+        venue_parts.append(entry["journal"])
+    elif "booktitle" in entry:
+        venue_parts.append(entry["booktitle"])
+    elif "publisher" in entry:
+        venue_parts.append(entry["publisher"])
+    elif "howpublished" in entry:
+        venue_parts.append(entry["howpublished"])
+    if "volume" in entry:
+        venue_parts.append(f"vol.~{entry['volume']}")
+    if "number" in entry:
+        venue_parts.append(f"no.~{entry['number']}")
+    if "pages" in entry:
+        venue_parts.append(f"pp.~{entry['pages']}")
+    if venue_parts:
+        parts.append(", ".join(venue_parts) + ".")
+
+    # ── Clickable hyperlink — "Retrieved from \url{…}" ────────────────────
+    url = entry.get("url") or entry.get("howpublished", "")
+    # howpublished sometimes contains \url{…} already; extract raw URL
+    url_match = re.match(r"\\url\{(.+?)\}", url)
+    if url_match:
+        url = url_match.group(1)
+    if url and url.startswith("http"):
+        parts.append(f"Retrieved from \\url{{{url}}}")
+    elif "doi" in entry:
+        parts.append(f"\\url{{https://doi.org/{entry['doi']}}}")
+
+    return f"\\bibitem{{{entry['key']}}} " + " ".join(parts)
+
+
+def _build_thebibliography(bib_raw: str) -> str:
+    """
+    Convert raw BibTeX content into a self-contained
+    ``\\begin{thebibliography}`` block.
+
+    * No ``biblatex`` package or ``biber`` tool required.
+    * Adds itself to the Table of Contents via ``\\addcontentsline``.
+    """
+    clean = _sanitize_bib(bib_raw)
+    entries = _parse_bib_entries(clean)
+    if not entries:
+        return ""
+    lines: list[str] = [
+        "",
+        "% ═══ References (auto-generated from BibTeX entries) ═══════════════",
+        "\\clearpage",
+        "\\phantomsection",
+        "\\addcontentsline{toc}{section}{References}",
+        f"\\begin{{thebibliography}}{{{len(entries)}}}",
+        "",
+    ]
+    for entry in entries:
+        lines.append(_format_bib_as_bibitem(entry))
+        lines.append("")
+    lines.append("\\end{thebibliography}")
+    return "\n".join(lines)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Graph nodes
 # ══════════════════════════════════════════════════════════════════════════════
@@ -131,6 +280,7 @@ async def fan_out_node(state: LaTeXPipelineState) -> dict:
     )
 
     # ── 2. BibTeX references ──────────────────────────────────────────────
+    log.info("[DEBUG] Starting BibTeX reference generation...")
     bib_prompt = (
         "Based on the following research request, generate a comprehensive BibTeX "
         "reference file (.bib) with realistic, well-formatted academic and industry "
@@ -147,6 +297,9 @@ async def fan_out_node(state: LaTeXPipelineState) -> dict:
         "- Make references relevant to the specific topic and region\n"
         "- Output ONLY valid BibTeX — no markdown fences, no explanations"
     )
+    log.info("[DEBUG] BibTeX prompt length: %d characters", len(bib_prompt))
+    log.info("[DEBUG] BibTeX prompt (first 200 chars): %s", bib_prompt[:200])
+    
     bib_task = _call_claude(
         prompt=bib_prompt,
         system_prompt=(
@@ -156,6 +309,7 @@ async def fan_out_node(state: LaTeXPipelineState) -> dict:
         max_tokens=2000,
         temperature=0.3,
     )
+    log.info("[DEBUG] BibTeX task created (awaiting result...)")
 
     # ── 3. Strategy / 5W1H ────────────────────────────────────────────────
     strategy_prompt = (
@@ -191,9 +345,19 @@ async def fan_out_node(state: LaTeXPipelineState) -> dict:
     )
 
     # ── Run all three concurrently ────────────────────────────────────────
+    log.info("[DEBUG] Awaiting all three parallel Claude calls...")
     latex_code, bib_content, strategy_text = await asyncio.gather(
         latex_task, bib_task, strategy_task,
     )
+    log.info("[DEBUG] All three Claude calls completed!")
+
+    # Debug: Log raw BibTeX content
+    log.info("[DEBUG] ═══════════════════════════════════════════════════════════")
+    log.info("[DEBUG] RAW BibTeX content received (%d chars):", len(bib_content))
+    log.info("[DEBUG] First 500 chars: %s", bib_content[:500])
+    log.info("[DEBUG] Contains '@' entries: %s", "@" in bib_content)
+    log.info("[DEBUG] Number of '@' symbols: %d", bib_content.count("@"))
+    log.info("[DEBUG] ═══════════════════════════════════════════════════════════")
 
     was_truncated = "\\end{document}" not in latex_code
     if was_truncated:
@@ -222,41 +386,48 @@ async def merge_node(state: LaTeXPipelineState) -> dict:
     """
     Merge three parallel outputs into a single compilable LaTeX document.
 
-    Steps:
-      1. Inject ``biblatex`` package into the preamble.
-      2. Insert strategy section before ``\\end{document}``.
-      3. Append ``\\printbibliography`` before ``\\end{document}``.
+    Uses a self-contained ``thebibliography`` block (no biber/biblatex needed)
+    so that references **always** appear in the PDF and in the Table of Contents.
     """
     latex = state["latex_code"]
     bib_raw = state.get("bib_content", "") or ""
     strategy_raw = state.get("strategy_text", "") or ""
 
-    bib_clean = _sanitize_bib(bib_raw) if bib_raw else ""
     strategy_clean = _sanitize_strategy(strategy_raw) if strategy_raw else ""
 
-    has_bib = bool(bib_clean and "@" in bib_clean)
+    # Build a self-contained thebibliography block (no biber required)
+    bib_block = _build_thebibliography(bib_raw) if bib_raw else ""
 
-    log.info(
-        "[LaTeX Graph] Merging — strategy %d chars, bib %d entries",
-        len(strategy_clean),
-        bib_clean.count("@"),
-    )
+    # Strip any conflicting bibliography commands Claude may have generated
+    if bib_block:
+        latex = re.sub(r"\\bibliography\{[^}]*\}\s*\n?", "", latex)
+        latex = re.sub(r"\\bibliographystyle\{[^}]*\}\s*\n?", "", latex)
+        latex = re.sub(r"\\printbibliography(?:\[[^\]]*\])?\s*\n?", "", latex)
+        latex = re.sub(r"\\addbibresource\{[^}]*\}\s*\n?", "", latex)
+        # Remove biblatex package if injected by Claude (we use thebibliography)
+        latex = re.sub(
+            r"\\usepackage(?:\[[^\]]*\])?\{biblatex\}\s*\n?",
+            "% (biblatex removed — using thebibliography instead)\n",
+            latex,
+        )
 
-    # ── 1. Inject biblatex preamble ───────────────────────────────────────
-    if has_bib and "biblatex" not in latex and "\\bibliography{" not in latex:
+        # Ensure hyperref + url packages are loaded (needed for clickable \url{})
         begin_doc = latex.find("\\begin{document}")
         if begin_doc != -1:
-            bib_preamble = (
-                "\n% ── Bibliography setup (auto-injected) ──────────────────────\n"
-                "\\usepackage[backend=biber,style=authoryear,sorting=nyt,"
-                "maxbibnames=3,natbib=true]{biblatex}\n"
-                "\\addbibresource{reference.bib}\n\n"
-            )
-            latex = latex[:begin_doc] + bib_preamble + latex[begin_doc:]
-        else:
-            log.warning("[merge] \\begin{document} not found — bib preamble skipped")
+            pkg_block = ""
+            if not re.search(r"\\usepackage(\[[^\]]*\])?\{url\}", latex):
+                pkg_block += "\\usepackage{url}\n"
+            if not re.search(r"\\usepackage(\[[^\]]*\])?\{hyperref\}", latex):
+                pkg_block += "\\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue]{hyperref}\n"
+            if pkg_block:
+                latex = latex[:begin_doc] + pkg_block + latex[begin_doc:]
 
-    # ── 2. Build injection block ──────────────────────────────────────────
+    log.info(
+        "[LaTeX Graph] Merging — strategy %d chars, bib block %d chars",
+        len(strategy_clean), len(bib_block),
+    )
+
+    # ── Build injection block ─────────────────────────────────────────────
     injection = "\n"
 
     if strategy_clean:
@@ -266,14 +437,10 @@ async def merge_node(state: LaTeXPipelineState) -> dict:
             f"{strategy_clean}\n"
         )
 
-    if has_bib:
-        injection += (
-            "\n% ═══ References (auto-injected) ═════════════════════════════\n"
-            "\\clearpage\n"
-            "\\printbibliography[title={References}]\n"
-        )
+    if bib_block:
+        injection += f"\n{bib_block}\n"
 
-    # ── 3. Insert before \end{document} ──────────────────────────────────
+    # ── Insert before \end{document} ─────────────────────────────────────
     end_doc = re.search(r"\\end\{document\}", latex)
     if end_doc:
         pos = end_doc.start()
@@ -292,7 +459,10 @@ async def sanitize_node(state: LaTeXPipelineState) -> dict:
     from marketintel_endpoints import _sanitize_latex
 
     sanitized = _sanitize_latex(state["latex_code"])
-    log.info("[LaTeX Graph] Sanitized LaTeX (%d chars)", len(sanitized))
+    log.info(
+        "[LaTeX Graph · Attempt %d] Sanitized — %d chars",
+        state["attempt"], len(sanitized),
+    )
     return {"sanitized_latex": sanitized}
 
 
@@ -300,8 +470,12 @@ async def sanitize_node(state: LaTeXPipelineState) -> dict:
 
 async def compile_node(state: LaTeXPipelineState) -> dict:
     """
-    Process charts / logos / fonts, write reference.bib, compile with
-    lualatex + biber.
+    Compile LaTeX → PDF with optional biber pass for bibliography.
+
+    When bib_content is available and contains valid @entries:
+        lualatex → biber → lualatex → lualatex   (4 passes)
+    Otherwise:
+        lualatex → lualatex                       (2 passes)
     """
     import lualatex_compiler
 
@@ -312,20 +486,21 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
     )
 
     try:
-        # Write reference.bib if available
-        bib_content = state.get("bib_content", "") or ""
-        has_bib = False
-        if bib_content:
-            bib_clean = _sanitize_bib(bib_content)
-            if "@" in bib_clean:
-                bib_path = os.path.join(work_dir, "reference.bib")
-                with open(bib_path, "w", encoding="utf-8") as f:
-                    f.write(bib_clean)
-                has_bib = True
-                log.info(
-                    "[LaTeX Graph · Attempt %d] Wrote reference.bib (%d bytes)",
-                    state["attempt"], len(bib_clean),
-                )
+        # Only invoke biber if the LaTeX itself uses biblatex (\addbibresource)
+        has_bib = "\\addbibresource" in state["sanitized_latex"]
+        if has_bib:
+            bib_content = state.get("bib_content", "") or ""
+            if bib_content:
+                bib_clean = _sanitize_bib(bib_content)
+                if "@" in bib_clean:
+                    bib_path = os.path.join(work_dir, "reference.bib")
+                    with open(bib_path, "w", encoding="utf-8") as f:
+                        f.write(bib_clean)
+                    log.info("[compile] Wrote reference.bib (%d bytes)", len(bib_clean))
+                else:
+                    has_bib = False
+            else:
+                has_bib = False
 
         modified_latex, charts = lualatex_compiler.process_latex(
             state["sanitized_latex"], work_dir,
@@ -539,15 +714,24 @@ async def retry_incomplete_node(state: LaTeXPipelineState) -> dict:
     if not was_truncated:
         strategy = state.get("strategy_text", "") or ""
         bib = state.get("bib_content", "") or ""
-        if strategy and "Strategic Recommendations" not in merged:
-            end_doc = merged.rfind("\\end{document}")
-            if end_doc != -1:
-                strategy_clean = _sanitize_strategy(strategy)
-                bib_section = ""
-                if bib and "\\printbibliography" not in merged:
-                    bib_section = "\\clearpage\n\\printbibliography[title={References}]\n"
-                injection = f"\n\\clearpage\n{strategy_clean}\n{bib_section}"
-                merged = merged[:end_doc] + injection + "\n\\end{document}\n"
+        end_doc = merged.rfind("\\end{document}")
+        if end_doc != -1:
+            injection_parts: list[str] = []
+            if strategy and "Strategic Recommendations" not in merged:
+                injection_parts.append(
+                    f"\\clearpage\n{_sanitize_strategy(strategy)}"
+                )
+            if bib and "thebibliography" not in merged:
+                bib_block = _build_thebibliography(bib)
+                if bib_block:
+                    injection_parts.append(bib_block)
+            if injection_parts:
+                merged = (
+                    merged[:end_doc]
+                    + "\n"
+                    + "\n".join(injection_parts)
+                    + "\n\\end{document}\n"
+                )
 
     return {"latex_code": merged, "attempt": attempt, "was_truncated": was_truncated}
 
@@ -580,8 +764,8 @@ async def retry_syntax_node(state: LaTeXPipelineState) -> dict:
         "- Remove forbidden packages: inputenc, fontenc, lmodern, babel\n"
         "- Convert \\href → \\url\n"
         "- Do NOT use \\title{}, \\author{}, \\date{}, or \\maketitle\n"
-        "- Keep the \\usepackage[…]{biblatex} and \\addbibresource{reference.bib} if present\n"
-        "- Keep the \\printbibliography command if present\n"
+        "- Keep the \\begin{thebibliography}...\\end{thebibliography} section if present\n"
+        "- Keep \\addcontentsline{toc}{section}{References} if present\n"
         "- MUST end with \\end{document}\n"
         "- Return the COMPLETE fixed document (\\documentclass … \\end{document})\n"
         "- No markdown code fences, no explanations — ONLY LaTeX code"
