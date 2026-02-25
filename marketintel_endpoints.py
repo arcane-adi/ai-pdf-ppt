@@ -32,7 +32,7 @@ load_dotenv()
 # Interpolates max_tokens based on num_pages using known anchor points.
 # Empirical: 5000 tokens ⇒ ~11 pages, so ~450 tokens/page of content
 # Anchor points:  10 pages → 4500,  20 pages → 8500,  30 pages → 12500
-_TOKEN_ANCHORS = [(10, 4500), (20, 8500), (30, 12500)]
+_TOKEN_ANCHORS = [(10, 6000), (20, 10000), (30, 14000)]
 
 
 def pages_to_max_tokens(num_pages: int) -> int:
@@ -517,7 +517,10 @@ TITLE PAGE (CRITICAL — NO blank first page):
         "system_prompt": system_prompt,
         "max_tokens": effective_max_tokens,
         "temperature": 0.3,
+        "output_type": request.output_type,
         "latex_code": "",
+        "bib_content": "",
+        "strategy_text": "",
         "sanitized_latex": "",
         "pdf_bytes": b"",
         "charts_generated": 0,
@@ -634,7 +637,10 @@ TITLE PAGE (CRITICAL — NO blank first page):
         "system_prompt": system_prompt,
         "max_tokens": effective_max_tokens,
         "temperature": 0.3,
+        "output_type": request.output_type,
         "latex_code": "",
+        "bib_content": "",
+        "strategy_text": "",
         "sanitized_latex": "",
         "pdf_bytes": b"",
         "charts_generated": 0,
