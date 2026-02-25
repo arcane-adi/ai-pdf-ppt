@@ -10,14 +10,30 @@ FROM ubuntu:22.04 AS tex-base
 # Prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install essential system packages and TeX Live
-# texlive-full already includes texlive-fonts-extra, texlive-lang-all, texlive-science
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    texlive-full \
+# Install essential system packages and TeX Live (lualatex + required packages)
+# Using individual texlive packages instead of texlive-full to keep the image
+# smaller and avoid dependency issues with --no-install-recommends.
+RUN apt-get update && apt-get install -y \
+    # TeX Live core + lualatex engine
+    texlive-base \
+    texlive-luatex \
+    texlive-latex-base \
+    texlive-latex-recommended \
+    texlive-latex-extra \
+    texlive-fonts-recommended \
+    texlive-fonts-extra \
+    texlive-pictures \
+    texlive-science \
+    texlive-bibtex-extra \
+    texlive-plain-generic \
+    # Font utilities needed by fontspec / lualatex
+    texlive-font-utils \
+    # System utilities
     curl \
     wget \
     git \
     build-essential \
+    # Python
     python3 \
     python3-venv \
     python3-dev \
