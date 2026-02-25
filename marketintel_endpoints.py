@@ -6,6 +6,8 @@ import logging
 import os
 import shutil
 import tempfile
+import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 import httpx
@@ -308,12 +310,24 @@ async def _call_claude(
     # Use longer timeout for large LaTeX generation requests
     timeout_seconds = 300.0 if max_tokens > 8000 else 400
     
+    request_sent_at = datetime.now(timezone.utc)
+    request_start = time.monotonic()
+    log.info("Claude request sent at %s", request_sent_at.isoformat())
+
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(
                 messages_url,
                 headers=headers,
                 json=payload
+            )
+
+            response_received_at = datetime.now(timezone.utc)
+            duration_seconds = time.monotonic() - request_start
+            log.info(
+                "Claude response received at %s (duration %.3fs)",
+                response_received_at.isoformat(),
+                duration_seconds,
             )
             
             if response.status_code == 200:
@@ -342,15 +356,18 @@ async def _call_claude(
                 raise HTTPException(status_code=response.status_code, detail=error_detail)
                 
     except httpx.TimeoutException as e:
-        log.error(f"Claude API timeout: {e}")
+        duration_seconds = time.monotonic() - request_start
+        log.error("Claude API timeout after %.3fs: %s", duration_seconds, e)
         raise HTTPException(status_code=504, detail="Claude API request timed out")
     except httpx.ConnectError as e:
-        log.error(f"Claude API connection error: {e}")
+        duration_seconds = time.monotonic() - request_start
+        log.error("Claude API connection error after %.3fs: %s", duration_seconds, e)
         raise HTTPException(status_code=503, detail="Could not connect to Claude API")
     except HTTPException:
         raise
     except Exception as e:
-        log.exception(f"Unexpected error calling Claude API: {e}")
+        duration_seconds = time.monotonic() - request_start
+        log.exception("Unexpected error calling Claude API after %.3fs: %s", duration_seconds, e)
         raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
 
 
@@ -510,7 +527,7 @@ TITLE PAGE (CRITICAL — NO blank first page):
     # Run LaTeX generation pipeline with LangGraph retry logic
     from latex_retry_graph import latex_pipeline
 
-    log.info(f"Starting LaTeX retry pipeline for {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
+    log.info(f"Starting LaTeX code generation and compilationpipeline for {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
 
     initial_state = {
         "original_prompt": template_prompt,

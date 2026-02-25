@@ -27,6 +27,8 @@ import os
 import re
 import shutil
 import tempfile
+import time
+from datetime import datetime, timezone
 from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -54,6 +56,8 @@ class LaTeXPipelineState(TypedDict):
     error_type: str        # "none" | "incomplete" | "syntax_error"
     error_details: str
     status: str            # "pending" | "success" | "failed"
+    generated_at: str
+    generated_monotonic: float
 
 
 # ── Graph nodes ───────────────────────────────────────────────────────────────
@@ -72,6 +76,14 @@ async def generate_node(state: LaTeXPipelineState) -> dict:
         temperature=state["temperature"],
     )
 
+    generated_at = datetime.now(timezone.utc)
+    generated_monotonic = time.monotonic()
+    log.info(
+        "[LaTeX Graph · Attempt %d] Claude generation completed at %s sending code for compilation",
+        attempt,
+        generated_at.isoformat(),
+    )
+
     was_truncated = "\\end{document}" not in latex_code
     if was_truncated:
         log.warning(
@@ -79,7 +91,12 @@ async def generate_node(state: LaTeXPipelineState) -> dict:
             attempt,
         )
 
-    return {"latex_code": latex_code, "was_truncated": was_truncated}
+    return {
+        "latex_code": latex_code,
+        "was_truncated": was_truncated,
+        "generated_at": generated_at.isoformat(),
+        "generated_monotonic": generated_monotonic,
+    }
 
 
 async def sanitize_node(state: LaTeXPipelineState) -> dict:
@@ -119,6 +136,14 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
             len(pdf_bytes),
             charts,
         )
+        generated_monotonic = state.get("generated_monotonic")
+        if generated_monotonic is not None:
+            duration_seconds = time.monotonic() - generated_monotonic
+            log.info(
+                "[LaTeX Graph · Attempt %d] Time after Claude LaTeX code generation to PDF success: %.3fs",
+                state["attempt"],
+                duration_seconds,
+            )
         return {
             "pdf_bytes": pdf_bytes,
             "charts_generated": charts,
