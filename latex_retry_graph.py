@@ -2,7 +2,7 @@
 LangGraph retry pipeline for LaTeX code generation and compilation.
 
 Three parallel generation tasks run inside a single fan-out node:
-  1. LaTeX document code  — the main LuaLaTeX body
+  1. LaTeX document code  — the main LuaLaTeX body 
   2. reference.bib        — BibTeX entries derived from the query context
   3. Strategy 5W1H text   — a LaTeX *fragment* with strategic recommendations
 
