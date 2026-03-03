@@ -80,8 +80,14 @@ def _sanitize_latex(latex: str) -> str:
       6. Inject \\setlength{\\headheight}{40pt} if fancyhdr is used but headheight is missing
       7. Fix commas inside 4-digit years  (2,024 → 2024)
       8. Balance unclosed braces
-      9. Close unclosed environments
+      9. Close unclosed environments  (LIFO stack — always runs, not just on truncated docs)
      10. Guarantee \\end{document} is the last meaningful line
+
+    NOTE: Steps 8–10 now run unconditionally, even when \\end{document} is already present.
+    ``merge_node`` can inject \\end{document} onto a body that still has open environments
+    (e.g. a \\begin{itemize} that was cut off mid-token), causing lualatex to crash with
+    "You can't use \\end in internal vertical mode".  Stripping and rebuilding the closing
+    section every time is the only safe approach.
     """
     import re
 
@@ -143,17 +149,30 @@ def _sanitize_latex(latex: str) -> str:
     text = re.sub(r"\b(\d),(\d{3})\b", r"\1\2", text)
 
     # ── 8 & 9 & 10. Completeness — braces, environments, \end{document} ──
-    if "\\end{document}" in text:
-        return text                        # already complete — done
+    #
+    # ALWAYS strip any existing \end{document}, fix open environments/braces,
+    # then re-attach \end{document} as the last line.
+    #
+    # Why: merge_node injects \end{document} onto a body that was truncated
+    # mid-environment (e.g. inside \begin{itemize}).  The old guard
+    #   "if \end{document} in text: return"
+    # caused the sanitizer to skip all structure checks, which left orphan
+    # \begin{...} tags and caused lualatex to abort with:
+    #   "! You can't use \end' in internal vertical mode"
 
-    log.warning("⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing.")
+    # Locate the last \end{document} and work on the body before it
+    end_doc_matches = list(re.finditer(r"\\end\{document\}", text))
+    if not end_doc_matches:
+        log.warning("⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing.")
+        # Trim back to last complete line (avoid mid-command splice)
+        last_nl = text.rfind("\n")
+        if last_nl > len(text) * 0.8:
+            text = text[:last_nl]
+    else:
+        # Strip from the last \end{document} onward so we can rebuild cleanly
+        text = text[:end_doc_matches[-1].start()].rstrip()
 
-    # Trim back to last complete line (avoid mid-command splice)
-    last_nl = text.rfind("\n")
-    if last_nl > len(text) * 0.8:
-        text = text[:last_nl]
-
-    # Balance unclosed braces
+    # Balance unclosed braces (character scan for accuracy)
     open_braces = 0
     for ch in text:
         if ch == '{':
@@ -163,23 +182,45 @@ def _sanitize_latex(latex: str) -> str:
     brace_fix = ""
     if open_braces > 0:
         brace_fix = "}" * open_braces
-        log.warning("⚠️  Fixing %d unclosed brace(s) in truncated LaTeX.", open_braces)
+        log.warning("⚠️  Fixing %d unclosed brace(s) in LaTeX.", open_braces)
 
-    # Close unclosed environments
-    open_envs: list[str] = []
-    for m in re.finditer(r"\\begin\{(\w+)\}", text):
-        open_envs.append(m.group(1))
-    for m in re.finditer(r"\\end\{(\w+)\}", text):
-        env = m.group(1)
-        if env in open_envs:
-            open_envs.remove(env)
-
-    closing = "\n" + brace_fix + "\n"
-    for env in reversed(open_envs):
+    # Close unclosed environments using a proper LIFO stack.
+    # Only scan inside \begin{document}…\end{document} to avoid false positives
+    # from preamble definitions like \newenvironment{itemize}{...}{...}.
+    doc_body_start = text.find("\\begin{document}")
+    scan_region = text[doc_body_start:] if doc_body_start != -1 else text
+    env_stack: list[str] = []
+    for m in re.finditer(r"\\(begin|end)\{([^}]+)\}", scan_region):
+        tag = m.group(1)
+        env = m.group(2).strip()
         if env == "document":
+            if tag == "begin":
+                env_stack.clear()   # reset on entering document body
             continue
-        closing += f"\\end{{{env}}}\n"
-    closing += "\\end{document}\n"
+        if tag == "begin":
+            env_stack.append(env)
+        elif tag == "end":
+            if env_stack and env_stack[-1] == env:
+                # Normal LIFO close
+                env_stack.pop()
+            elif env in env_stack:
+                # Out-of-order close — unwind stack up to the matching \begin
+                while env_stack and env_stack[-1] != env:
+                    env_stack.pop()
+                if env_stack:
+                    env_stack.pop()
+            # else: spurious \end{} with no matching \begin — ignore
+
+    if env_stack:
+        log.warning(
+            "⚠️  Auto-closing %d open environment(s): %s",
+            len(env_stack), ", ".join(reversed(env_stack)),
+        )
+
+    closing = "\n" + brace_fix
+    for env in reversed(env_stack):
+        closing += f"\n\\end{{{env}}}"
+    closing += "\n\\end{document}\n"
 
     return text + closing
 
