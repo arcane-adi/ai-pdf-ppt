@@ -237,9 +237,9 @@ async def merge_node(state: LaTeXPipelineState) -> dict:
     has_bib = bool(bib_clean and "@" in bib_clean)
 
     log.info(
-        "[LaTeX Graph] Merging — strategy %d chars, bib %d entries",
+        "[LaTeX Graph] Merging — strategy %d chars, bib block %d chars",
         len(strategy_clean),
-        bib_clean.count("@"),
+        len(bib_clean),
     )
 
     # ── 1. Inject biblatex preamble ───────────────────────────────────────
@@ -292,7 +292,10 @@ async def sanitize_node(state: LaTeXPipelineState) -> dict:
     from marketintel_endpoints import _sanitize_latex
 
     sanitized = _sanitize_latex(state["latex_code"])
-    log.info("[LaTeX Graph] Sanitized LaTeX (%d chars)", len(sanitized))
+    log.info(
+        "[LaTeX Graph · Attempt %d] Sanitized — %d chars",
+        state["attempt"], len(sanitized),
+    )
     return {"sanitized_latex": sanitized}
 
 
@@ -311,6 +314,7 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
         state["attempt"], work_dir,
     )
 
+    compile_succeeded = False
     try:
         # Write reference.bib if available
         bib_content = state.get("bib_content", "") or ""
@@ -341,6 +345,7 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
             "[LaTeX Graph · Attempt %d] ✅ PDF compiled (%d bytes, %d charts)",
             state["attempt"], len(pdf_bytes), charts,
         )
+        compile_succeeded = True
         return {
             "pdf_bytes": pdf_bytes,
             "charts_generated": charts,
@@ -363,7 +368,7 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
 
     finally:
         keep_on_fail = os.getenv("LATEX_KEEP_TEMP", "0") == "1"
-        if keep_on_fail and state.get("status") != "success":
+        if keep_on_fail and not compile_succeeded:
             log.info("[LaTeX Graph] Preserving temp dir for debug: %s", work_dir)
         else:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -534,6 +539,12 @@ async def retry_incomplete_node(state: LaTeXPipelineState) -> dict:
         merged = state["latex_code"].rstrip() + "\n" + completion.strip()
 
     was_truncated = "\\end{document}" not in merged
+    if was_truncated:
+        log.warning(
+            "⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing."
+        )
+        merged = merged.rstrip() + "\n\\end{document}\n"
+        was_truncated = False
 
     # Re-inject strategy + bibliography if the retry replaced everything
     if not was_truncated:
@@ -598,6 +609,12 @@ async def retry_syntax_node(state: LaTeXPipelineState) -> dict:
     )
 
     was_truncated = "\\end{document}" not in fixed
+    if was_truncated:
+        log.warning(
+            "⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing."
+        )
+        fixed = fixed.rstrip() + "\n\\end{document}\n"
+        was_truncated = False
     return {"latex_code": fixed, "attempt": attempt, "was_truncated": was_truncated}
 
 
