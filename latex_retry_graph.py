@@ -485,6 +485,7 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
         state["attempt"], work_dir,
     )
 
+    compile_succeeded = False
     try:
         # Only invoke biber if the LaTeX itself uses biblatex (\addbibresource)
         has_bib = "\\addbibresource" in state["sanitized_latex"]
@@ -516,6 +517,7 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
             "[LaTeX Graph · Attempt %d] ✅ PDF compiled (%d bytes, %d charts)",
             state["attempt"], len(pdf_bytes), charts,
         )
+        compile_succeeded = True
         return {
             "pdf_bytes": pdf_bytes,
             "charts_generated": charts,
@@ -530,15 +532,22 @@ async def compile_node(state: LaTeXPipelineState) -> dict:
             "[LaTeX Graph · Attempt %d] ❌ Compilation failed: %s",
             state["attempt"], error_msg[:300],
         )
+        # Reset was_truncated: _sanitize_latex now closes all open environments
+        # unconditionally, so a compilation failure is always a syntax/structure
+        # error — never a simple truncation.  This forces evaluate_edge to route
+        # to retry_syntax_node (full document rewrite) rather than
+        # retry_incomplete_node (append-only), which made the broken document
+        # progressively larger without fixing the root structural fault.
         return {
             "error_type": "syntax_error",
             "error_details": error_msg,
             "status": "pending",
+            "was_truncated": False,
         }
 
     finally:
         keep_on_fail = os.getenv("LATEX_KEEP_TEMP", "0") == "1"
-        if keep_on_fail and state.get("status") != "success":
+        if keep_on_fail and not compile_succeeded:
             log.info("[LaTeX Graph] Preserving temp dir for debug: %s", work_dir)
         else:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -672,7 +681,12 @@ async def retry_incomplete_node(state: LaTeXPipelineState) -> dict:
         attempt,
     )
 
-    lines = state["latex_code"].strip().split("\n")
+    # Use sanitized_latex (env-repaired by _sanitize_latex) rather than
+    # latex_code (the raw merge output with broken open environments). Appending
+    # Claude's continuation to the *broken* base produced a larger but equally
+    # broken document on every retry.
+    base = state.get("sanitized_latex") or state["latex_code"]
+    lines = base.strip().split("\n")
     last_20 = "\n".join(lines[-20:])
 
     completion_prompt = (
@@ -706,9 +720,15 @@ async def retry_incomplete_node(state: LaTeXPipelineState) -> dict:
     if "\\documentclass" in completion:
         merged = completion
     else:
-        merged = state["latex_code"].rstrip() + "\n" + completion.strip()
+        merged = base.rstrip() + "\n" + completion.strip()
 
     was_truncated = "\\end{document}" not in merged
+    if was_truncated:
+        log.warning(
+            "⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing."
+        )
+        merged = merged.rstrip() + "\n\\end{document}\n"
+        was_truncated = False
 
     # Re-inject strategy + bibliography if the retry replaced everything
     if not was_truncated:
@@ -782,6 +802,12 @@ async def retry_syntax_node(state: LaTeXPipelineState) -> dict:
     )
 
     was_truncated = "\\end{document}" not in fixed
+    if was_truncated:
+        log.warning(
+            "⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing."
+        )
+        fixed = fixed.rstrip() + "\n\\end{document}\n"
+        was_truncated = False
     return {"latex_code": fixed, "attempt": attempt, "was_truncated": was_truncated}
 
 
