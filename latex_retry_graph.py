@@ -345,10 +345,24 @@ async def fan_out_node(state: LaTeXPipelineState) -> dict:
     )
 
     # ── Run all three concurrently ────────────────────────────────────────
+    # Bound total fan-out latency so one stuck call cannot hang the request.
     log.info("[DEBUG] Awaiting all three parallel Claude calls...")
-    latex_code, bib_content, strategy_text = await asyncio.gather(
-        latex_task, bib_task, strategy_task,
-    )
+    individual_timeout = min(max(120.0, state["max_tokens"] * 0.04), 480.0)
+    gather_timeout = individual_timeout + 60.0
+    try:
+        latex_code, bib_content, strategy_text = await asyncio.wait_for(
+            asyncio.gather(latex_task, bib_task, strategy_task),
+            timeout=gather_timeout,
+        )
+    except asyncio.TimeoutError:
+        log.error(
+            "[LaTeX Graph · Attempt %d] Fan-out timed out after %.0fs",
+            attempt,
+            gather_timeout,
+        )
+        raise RuntimeError(
+            f"Fan-out timed out after {gather_timeout:.0f}s — one or more Claude API calls did not respond in time"
+        )
     log.info("[DEBUG] All three Claude calls completed!")
 
     # Debug: Log raw BibTeX content

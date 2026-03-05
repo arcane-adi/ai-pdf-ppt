@@ -1,5 +1,8 @@
 """Main entrypoint for the Market Intelligence backend."""
  
+import logging
+from contextlib import asynccontextmanager
+
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,10 +10,20 @@ from fastapi.middleware.cors import CORSMiddleware
 # Load environment variables from .env file
 load_dotenv()
 
+log = logging.getLogger("market-intelligence-backend")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log.info("Market Intelligence backend started")
+    yield
+    log.warning("Shutdown signal received — allowing in-flight requests to drain")
+
 app = FastAPI(
     title="LaTeX Chart PDF Generator (lualatex)",
     description="Convert LaTeX code to PDF with dynamic chart generation using lualatex/MikTeX with custom fonts",
     version="2.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(

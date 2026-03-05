@@ -309,13 +309,20 @@ async def _call_claude(
     if not api_key:
         raise HTTPException(status_code=500, detail="API key not configured")
     
-    # Build the messages URL
-    if "/anthropic/v1" in endpoint:
-        messages_url = f"{endpoint.rstrip('/')}/messages"
-    elif "/anthropic/" in endpoint:
-        messages_url = f"{endpoint.rstrip('/')}/v1/messages"
+    # Build the messages URL from any supported base format:
+    #   1) https://.../anthropic/v1/messages
+    #   2) https://.../anthropic/v1
+    #   3) https://.../anthropic
+    #   4) https://... (resource root)
+    endpoint = endpoint.strip().rstrip("/")
+    if endpoint.endswith("/anthropic/v1/messages"):
+        messages_url = endpoint
+    elif endpoint.endswith("/anthropic/v1"):
+        messages_url = f"{endpoint}/messages"
+    elif endpoint.endswith("/anthropic"):
+        messages_url = f"{endpoint}/v1/messages"
     else:
-        messages_url = f"{endpoint.rstrip('/')}/anthropic/v1/messages"
+        messages_url = f"{endpoint}/anthropic/v1/messages"
     
     # Build headers
     headers = {
@@ -346,8 +353,9 @@ async def _call_claude(
     
     log.info(f"Calling Claude API at {messages_url} with model {deployment}, max_tokens={max_tokens}")
     
-    # Use longer timeout for large LaTeX generation requests
-    timeout_seconds = 300.0 if max_tokens > 8000 else 400
+    # Scale timeout with token budget (was previously inverted for large requests).
+    # 500-2000 tokens -> 120s, 8000 -> 320s, 10000 -> 400s, cap at 480s.
+    timeout_seconds = min(max(120.0, max_tokens * 0.04), 480.0)
     
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
@@ -575,6 +583,9 @@ TITLE PAGE (CRITICAL — NO blank first page):
 
     try:
         result = await latex_pipeline.ainvoke(initial_state)
+    except asyncio.CancelledError:
+        log.warning("Pipeline cancelled (server shutting down or client disconnected)")
+        raise HTTPException(status_code=503, detail="Request cancelled — server is shutting down")
     except HTTPException:
         raise
     except Exception as e:
@@ -695,6 +706,9 @@ TITLE PAGE (CRITICAL — NO blank first page):
 
     try:
         result = await latex_pipeline.ainvoke(initial_state)
+    except asyncio.CancelledError:
+        log.warning("Pipeline cancelled (server shutting down or client disconnected)")
+        raise HTTPException(status_code=503, detail="Request cancelled — server is shutting down")
     except HTTPException:
         raise
     except Exception as e:
