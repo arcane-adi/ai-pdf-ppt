@@ -1404,8 +1404,10 @@ def build_report_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
     # ════════════════════════════════════════════════════════════════════
     # BUILD PDF (multiBuild for TOC page numbers)
     # ════════════════════════════════════════════════════════════════════
+    actual_pages = 0
     try:
         doc.multiBuild(story)
+        actual_pages = doc.page
     except Exception as e:
         log.error("multiBuild failed, trying single build: %s", e)
         doc2 = SimpleDocTemplate(
@@ -1419,14 +1421,16 @@ def build_report_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
             onFirstPage=lambda c, d: None,
             onLaterPages=hf_fn,
         )
+        actual_pages = doc2.page
 
     with open(output_path, "rb") as f:
         pdf_bytes = f.read()
 
     log.info(
-        "Report PDF generated: %d bytes, %d charts", len(pdf_bytes), chart_counter[0]
+        "Report PDF generated: %d bytes, %d pages, %d charts",
+        len(pdf_bytes), actual_pages, chart_counter[0],
     )
-    return pdf_bytes
+    return pdf_bytes, actual_pages
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1605,6 +1609,387 @@ def build_presentation_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
         len(pdf_bytes), chart_counter[0],
     )
     return pdf_bytes
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# PPTX Presentation Builder (python-pptx)
+# ════════════════════════════════════════════════════════════════════════════
+
+def build_presentation_pptx(
+    content: Dict[str, Any],
+    work_dir: str,
+    target_slides: int = 10,
+) -> Tuple[bytes, int, int]:
+    """
+    Build a 16:9 PPTX presentation from structured JSON content.
+
+    Returns (pptx_bytes, charts_generated, slide_count).
+    """
+    from pptx import Presentation as PptxPresentation
+    from pptx.util import Inches, Pt, Emu
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    metadata   = content.get("metadata", {})
+    sections   = content.get("sections", [])
+    references = content.get("references", [])
+
+    title       = metadata.get("title", "Market Research Presentation")
+    subtitle    = metadata.get("subtitle", "")
+    author      = metadata.get("author", "Market Research Team")
+    date_str    = metadata.get("date", datetime.now().strftime("%B %Y"))
+    logo_file   = metadata.get("logo_file", "bgsw_logo.png")
+    font_file   = metadata.get("font_file", "bgsw_font.ttf")
+
+    logo_path = get_logo(work_dir, logo_file)
+    chart_counter = [0]
+
+    # ── Brand colors ─────────────────────────────────────────────────
+    PRIMARY   = RGBColor(0x00, 0x33, 0x66)
+    SECONDARY = RGBColor(0x34, 0x78, 0xBC)
+    ACCENT    = RGBColor(0x5A, 0x9B, 0xD4)
+    LIGHT_BG  = RGBColor(0xE8, 0xF0, 0xFE)
+    DARK_TEXT  = RGBColor(0x1A, 0x1A, 0x2E)
+    GRAY_TEXT  = RGBColor(0x66, 0x66, 0x66)
+    WHITE      = RGBColor(0xFF, 0xFF, 0xFF)
+
+    # ── Trim sections to target_slides ───────────────────────────────
+    # Each section = 1 content slide.  Extra slides: title + TOC + refs + thank you = ~3-4
+    max_content_slides = target_slides  # target is content slides only
+    if len(sections) > max_content_slides + 2:
+        log.info(
+            "Trimming sections from %d to %d for %d-slide target",
+            len(sections), max_content_slides, target_slides,
+        )
+        # Keep head (1-2), trim middle, keep tail (1-2)
+        keep_head = min(2, len(sections))
+        keep_tail = min(2, len(sections) - keep_head)
+        middle = sections[keep_head:len(sections) - keep_tail] if keep_tail else sections[keep_head:]
+        middle_allowed = max(1, max_content_slides - keep_head - keep_tail)
+        middle = middle[:middle_allowed]
+        sections = (
+            sections[:keep_head]
+            + middle
+            + (sections[-keep_tail:] if keep_tail else [])
+        )
+
+    # ── Create presentation ──────────────────────────────────────────
+    prs = PptxPresentation()
+    prs.slide_width  = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+
+    blank_layout = prs.slide_layouts[6]  # Blank layout
+
+    def _add_textbox(slide, left, top, width, height, text, font_size=18,
+                     bold=False, color=DARK_TEXT, alignment=PP_ALIGN.LEFT):
+        """Add a text box to a slide and return the text frame."""
+        txBox = slide.shapes.add_textbox(left, top, width, height)
+        tf = txBox.text_frame
+        tf.word_wrap = True
+        p = tf.paragraphs[0]
+        p.text = text
+        p.font.size = Pt(font_size)
+        p.font.bold = bold
+        p.font.color.rgb = color
+        p.alignment = alignment
+        return tf
+
+    def _add_accent_bar(slide, left, top, width, height=Pt(4)):
+        """Add a colored accent bar."""
+        shape = slide.shapes.add_shape(
+            1,  # MSO_SHAPE.RECTANGLE
+            left, top, width, height,
+        )
+        shape.fill.solid()
+        shape.fill.fore_color.rgb = SECONDARY
+        shape.line.fill.background()
+        return shape
+
+    # ════════════════════════════════════════════════════════════════
+    # TITLE SLIDE
+    # ════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(blank_layout)
+
+    # Background gradient (solid dark blue for simplicity)
+    bg = slide.background
+    fill = bg.fill
+    fill.solid()
+    fill.fore_color.rgb = RGBColor(0xF4, 0xF8, 0xFD)
+
+    # Logo
+    if logo_path and os.path.exists(logo_path):
+        try:
+            slide.shapes.add_picture(
+                logo_path,
+                Inches(5.2), Inches(0.5), Inches(3), Inches(1.8),
+            )
+        except Exception:
+            pass
+
+    # Accent bar
+    _add_accent_bar(slide, Inches(2), Inches(2.6), Inches(9.333), Pt(6))
+
+    # Title
+    _add_textbox(
+        slide, Inches(1.5), Inches(3), Inches(10.333), Inches(1.5),
+        title, font_size=36, bold=True, color=PRIMARY,
+        alignment=PP_ALIGN.CENTER,
+    )
+
+    # Subtitle
+    if subtitle:
+        _add_textbox(
+            slide, Inches(2), Inches(4.3), Inches(9.333), Inches(0.8),
+            subtitle, font_size=20, color=SECONDARY,
+            alignment=PP_ALIGN.CENTER,
+        )
+
+    # Author & date
+    _add_textbox(
+        slide, Inches(2), Inches(5.5), Inches(9.333), Inches(0.5),
+        f"{author}  |  {date_str}", font_size=14, color=GRAY_TEXT,
+        alignment=PP_ALIGN.CENTER,
+    )
+
+    # ════════════════════════════════════════════════════════════════
+    # TABLE OF CONTENTS SLIDE
+    # ════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(blank_layout)
+    _add_textbox(
+        slide, Inches(0.8), Inches(0.4), Inches(11.733), Inches(0.8),
+        "Table of Contents", font_size=28, bold=True, color=PRIMARY,
+        alignment=PP_ALIGN.LEFT,
+    )
+    _add_accent_bar(slide, Inches(0.8), Inches(1.15), Inches(4), Pt(4))
+
+    toc_text = ""
+    for i, sec in enumerate(sections, 1):
+        toc_text += f"{i}. {sec.get('title', f'Section {i}')}\n"
+
+    _add_textbox(
+        slide, Inches(1.2), Inches(1.5), Inches(11), Inches(5.5),
+        toc_text.strip(), font_size=16, color=DARK_TEXT,
+    )
+
+    # ════════════════════════════════════════════════════════════════
+    # CONTENT SLIDES
+    # ════════════════════════════════════════════════════════════════
+    for section in sections:
+        slide = prs.slides.add_slide(blank_layout)
+        section_title = section.get("title", "")
+        section_content = section.get("content", [])
+
+        # Section title
+        if section_title:
+            _add_textbox(
+                slide, Inches(0.8), Inches(0.3), Inches(11.733), Inches(0.7),
+                section_title, font_size=26, bold=True, color=PRIMARY,
+            )
+            _add_accent_bar(slide, Inches(0.8), Inches(0.95), Inches(3.5), Pt(3))
+
+        # Content area starting position
+        current_top = Inches(1.3)
+        content_left = Inches(0.8)
+        content_width = Inches(11.733)
+        slide_bottom = Inches(6.8)
+
+        for block in section_content:
+            if current_top >= slide_bottom:
+                break  # Don't overflow the slide
+
+            block_type = block.get("type", "paragraph")
+
+            if block_type == "paragraph":
+                text = block.get("text", "")
+                if text:
+                    tf = _add_textbox(
+                        slide, content_left, current_top, content_width, Inches(1),
+                        text, font_size=14, color=DARK_TEXT,
+                    )
+                    current_top += Inches(0.7)
+
+            elif block_type == "heading":
+                text = block.get("text", "")
+                level = block.get("level", 2)
+                if text:
+                    fsize = 22 if level <= 2 else 18
+                    _add_textbox(
+                        slide, content_left, current_top, content_width, Inches(0.5),
+                        text, font_size=fsize, bold=True, color=SECONDARY,
+                    )
+                    current_top += Inches(0.5)
+
+            elif block_type in ("bullet_list", "numbered_list"):
+                items = block.get("items", [])
+                if items:
+                    txBox = slide.shapes.add_textbox(
+                        content_left + Inches(0.3), current_top,
+                        content_width - Inches(0.3), Inches(2),
+                    )
+                    tf = txBox.text_frame
+                    tf.word_wrap = True
+                    for j, item in enumerate(items[:8]):  # limit items per slide
+                        p = tf.add_paragraph() if j > 0 else tf.paragraphs[0]
+                        prefix = f"{j+1}. " if block_type == "numbered_list" else "• "
+                        p.text = f"{prefix}{item}"
+                        p.font.size = Pt(13)
+                        p.font.color.rgb = DARK_TEXT
+                        p.space_after = Pt(4)
+                    current_top += Inches(0.35 * min(len(items), 8))
+
+            elif block_type == "table":
+                headers = block.get("headers", [])
+                rows = block.get("rows", [])
+                if headers or rows:
+                    num_cols = max(len(headers), max((len(r) for r in rows), default=0))
+                    if num_cols == 0:
+                        continue
+                    num_rows_display = min(len(rows), 6)  # limit rows for slide readability
+                    total_rows = (1 if headers else 0) + num_rows_display
+
+                    tbl = slide.shapes.add_table(
+                        total_rows, num_cols,
+                        content_left, current_top,
+                        content_width, Inches(0.4 * total_rows),
+                    )
+                    table = tbl.table
+
+                    row_idx = 0
+                    if headers:
+                        for c, h in enumerate(headers[:num_cols]):
+                            cell = table.cell(0, c)
+                            cell.text = str(h)
+                            for paragraph in cell.text_frame.paragraphs:
+                                paragraph.font.size = Pt(11)
+                                paragraph.font.bold = True
+                                paragraph.font.color.rgb = WHITE
+                            cell.fill.solid()
+                            cell.fill.fore_color.rgb = PRIMARY
+                        row_idx = 1
+
+                    for r_i, row in enumerate(rows[:num_rows_display]):
+                        for c, val in enumerate(row[:num_cols]):
+                            cell = table.cell(row_idx, c)
+                            cell.text = str(val)
+                            for paragraph in cell.text_frame.paragraphs:
+                                paragraph.font.size = Pt(10)
+                                paragraph.font.color.rgb = DARK_TEXT
+                            if r_i % 2 == 1:
+                                cell.fill.solid()
+                                cell.fill.fore_color.rgb = RGBColor(0xF5, 0xF8, 0xFC)
+                        row_idx += 1
+
+                    current_top += Inches(0.4 * total_rows + 0.2)
+
+            elif block_type == "chart":
+                chart_counter[0] += 1
+                chart_path = os.path.join(work_dir, f"chart_{chart_counter[0]}.png")
+                if generate_plotly_chart(block, chart_path):
+                    try:
+                        slide.shapes.add_picture(
+                            chart_path,
+                            content_left + Inches(1), current_top,
+                            Inches(9.5), Inches(4.5),
+                        )
+                        current_top += Inches(4.7)
+                    except Exception as e:
+                        log.error("Failed to embed chart in PPTX: %s", e)
+
+            elif block_type == "key_insight":
+                text = block.get("text", "")
+                if text:
+                    # Colored box for key insight
+                    shape = slide.shapes.add_shape(
+                        1,  # Rectangle
+                        content_left, current_top,
+                        content_width, Inches(0.8),
+                    )
+                    shape.fill.solid()
+                    shape.fill.fore_color.rgb = LIGHT_BG
+                    shape.line.color.rgb = PRIMARY
+                    shape.line.width = Pt(1.5)
+
+                    tf = shape.text_frame
+                    tf.word_wrap = True
+                    p = tf.paragraphs[0]
+                    p.text = f"KEY INSIGHT: {text}"
+                    p.font.size = Pt(13)
+                    p.font.bold = True
+                    p.font.color.rgb = PRIMARY
+                    current_top += Inches(1)
+
+            elif block_type == "quote":
+                text = block.get("text", "")
+                if text:
+                    _add_textbox(
+                        slide, content_left + Inches(0.5), current_top,
+                        content_width - Inches(1), Inches(0.8),
+                        f'"{text}"', font_size=14, color=GRAY_TEXT,
+                    )
+                    current_top += Inches(0.9)
+
+    # ════════════════════════════════════════════════════════════════
+    # REFERENCES SLIDE
+    # ════════════════════════════════════════════════════════════════
+    if references:
+        slide = prs.slides.add_slide(blank_layout)
+        _add_textbox(
+            slide, Inches(0.8), Inches(0.4), Inches(11.733), Inches(0.7),
+            "References", font_size=28, bold=True, color=PRIMARY,
+        )
+        _add_accent_bar(slide, Inches(0.8), Inches(1.05), Inches(3), Pt(3))
+
+        ref_texts = []
+        for i, ref in enumerate(references[:15], 1):  # max 15 refs on one slide
+            ref_text = (
+                f"[{i}] {ref.get('author', 'Unknown')}. "
+                f"({ref.get('year', 'n.d.')}). "
+                f"{ref.get('title', 'Untitled')}."
+            )
+            source = ref.get("source", "")
+            if source:
+                ref_text += f" {source}."
+            ref_texts.append(ref_text)
+
+        _add_textbox(
+            slide, Inches(0.8), Inches(1.4), Inches(11.733), Inches(5.5),
+            "\n".join(ref_texts), font_size=11, color=DARK_TEXT,
+        )
+
+    # ════════════════════════════════════════════════════════════════
+    # THANK YOU SLIDE
+    # ════════════════════════════════════════════════════════════════
+    slide = prs.slides.add_slide(blank_layout)
+    bg = slide.background
+    fill = bg.fill
+    fill.solid()
+    fill.fore_color.rgb = RGBColor(0xF4, 0xF8, 0xFD)
+
+    _add_textbox(
+        slide, Inches(1.5), Inches(2.5), Inches(10.333), Inches(1.5),
+        "Thank You", font_size=40, bold=True, color=PRIMARY,
+        alignment=PP_ALIGN.CENTER,
+    )
+    _add_textbox(
+        slide, Inches(2), Inches(4.2), Inches(9.333), Inches(0.8),
+        f"Questions? Contact: {author}", font_size=18, color=SECONDARY,
+        alignment=PP_ALIGN.CENTER,
+    )
+
+    # ── Save ─────────────────────────────────────────────────────────
+    output_path = os.path.join(work_dir, "presentation_output.pptx")
+    prs.save(output_path)
+
+    with open(output_path, "rb") as f:
+        pptx_bytes = f.read()
+
+    slide_count = len(prs.slides)
+    log.info(
+        "PPTX presentation generated: %d bytes, %d slides, %d charts",
+        len(pptx_bytes), slide_count, chart_counter[0],
+    )
+    return pptx_bytes, chart_counter[0], slide_count
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1974,17 +2359,166 @@ def reorder_sections(sections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# Programmatic content trimming — instant, deterministic, no Claude calls
+# ════════════════════════════════════════════════════════════════════════════
+
+def trim_content_for_pages(
+    content: Dict[str, Any],
+    target_pages: int,
+    actual_pages: int,
+    pass_num: int = 1,
+) -> Dict[str, Any]:
+    """
+    Deterministically trim content to approach *target_pages*.
+
+    Each *pass_num* (1-5) applies progressively more aggressive trimming:
+      1 — reduce section count
+      2 — also reduce blocks per section + trim references
+      3 — also truncate paragraph / bullet text and table rows
+      4 — also remove excess charts
+      5 — aggressive: minimal blocks, very short text
+
+    Always operates on a **deep copy** — the original dict is never mutated.
+    Returns the trimmed content dict.
+    """
+    import copy
+
+    content = copy.deepcopy(content)
+    sections = content.get("sections", [])
+    if not sections or actual_pages <= target_pages:
+        return content
+
+    # Base ratio: what fraction of content to keep
+    keep_ratio = target_pages / max(actual_pages, 1)
+    # Each pass makes trimming ~20 % more aggressive
+    aggression = 1.0 + (pass_num - 1) * 0.20
+    keep_ratio = keep_ratio / aggression
+    keep_ratio = max(0.15, min(keep_ratio, 0.95))
+
+    log.info(
+        "[Trim Pass %d] keep_ratio=%.2f  (target=%d, actual=%d, aggression=%.2f)",
+        pass_num, keep_ratio, target_pages, actual_pages, aggression,
+    )
+
+    # ── Classify sections ─────────────────────────────────────────────
+    protected_idx: set = set()
+    for i, sec in enumerate(sections):
+        title = (sec.get("title") or "").lower()
+        if i == 0:
+            protected_idx.add(i)
+        elif any(kw in title for kw in ("conclusion", "outlook", "closing")):
+            protected_idx.add(i)
+        elif any(kw in title for kw in ("strategic", "strategy", "5w1h",
+                                         "recommendation", "first principles")):
+            protected_idx.add(i)
+
+    # ── Pass 1+: Reduce section count ─────────────────────────────────
+    target_sect = max(
+        len(protected_idx) + 1,
+        int(len(sections) * keep_ratio + 0.5),
+    )
+    if len(sections) > target_sect:
+        kept, extra = [], []
+        for i, sec in enumerate(sections):
+            (kept if i in protected_idx else extra).append((i, sec))
+        slots = max(1, target_sect - len(kept))
+        extra = extra[:slots]
+        all_kept = sorted(kept + extra, key=lambda x: x[0])
+        sections = [sec for _, sec in all_kept]
+        content["sections"] = sections
+
+    # ── Pass 2+: Reduce blocks per section + references ───────────────
+    if pass_num >= 2:
+        max_blocks = max(3, int(7 * keep_ratio) + 2)
+        for sec in sections:
+            blocks = sec.get("content", [])
+            if len(blocks) > max_blocks:
+                sec["content"] = blocks[:max_blocks - 1] + [blocks[-1]]
+
+        refs = content.get("references", [])
+        max_refs = max(3, int(8 * keep_ratio))
+        if len(refs) > max_refs:
+            content["references"] = refs[:max_refs]
+
+    # ── Pass 3+: Truncate text + limit table rows ────────────────────
+    if pass_num >= 3:
+        max_words = max(20, int(50 * keep_ratio) + 10)
+        max_rows = max(3, int(5 * keep_ratio))
+        max_bullet = max(3, int(5 * keep_ratio))
+        for sec in sections:
+            for block in sec.get("content", []):
+                btype = block.get("type", "")
+                if btype == "paragraph":
+                    words = (block.get("text") or "").split()
+                    if len(words) > max_words:
+                        block["text"] = " ".join(words[:max_words]) + "."
+                elif btype == "bullet_list":
+                    items = block.get("items", [])
+                    block["items"] = items[:max_bullet]
+                    for j, item in enumerate(block["items"]):
+                        words = item.split()
+                        if len(words) > max_words:
+                            block["items"][j] = " ".join(words[:max_words]) + "."
+                elif btype == "table":
+                    rows = block.get("rows", [])
+                    if len(rows) > max_rows:
+                        block["rows"] = rows[:max_rows]
+
+    # ── Pass 4+: Remove excess charts ────────────────────────────────
+    if pass_num >= 4:
+        charts_kept = 0
+        max_charts = max(1, int(3 * keep_ratio))
+        for sec in sections:
+            new_blocks = []
+            for block in sec.get("content", []):
+                if block.get("type") == "chart":
+                    if charts_kept < max_charts:
+                        charts_kept += 1
+                        new_blocks.append(block)
+                    # else drop the chart
+                else:
+                    new_blocks.append(block)
+            sec["content"] = new_blocks
+
+    # ── Pass 5: Aggressive — minimal blocks, very short text ─────────
+    if pass_num >= 5:
+        agg_max_blocks = max(2, int(4 * keep_ratio) + 1)
+        agg_max_words = max(15, int(30 * keep_ratio))
+        for sec in sections:
+            blocks = sec.get("content", [])
+            if len(blocks) > agg_max_blocks:
+                sec["content"] = blocks[:agg_max_blocks]
+            for block in sec.get("content", []):
+                btype = block.get("type", "")
+                if btype == "paragraph":
+                    words = (block.get("text") or "").split()
+                    if len(words) > agg_max_words:
+                        block["text"] = " ".join(words[:agg_max_words]) + "."
+                elif btype == "bullet_list":
+                    block["items"] = block.get("items", [])[:3]
+
+    total_blocks = sum(len(s.get("content", [])) for s in sections)
+    log.info(
+        "[Trim Pass %d] Result: %d sections, %d total blocks",
+        pass_num, len(sections), total_blocks,
+    )
+    return content
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # Main Entry Point
 # ════════════════════════════════════════════════════════════════════════════
 
 def process_content_to_pdf(
     content_json: Dict[str, Any],
     output_type: str = "report",
-) -> Tuple[bytes, int]:
+    target_pages: int = 10,
+) -> Tuple[bytes, int, int]:
     """
     Main entry point: render structured JSON content into a PDF.
 
-    Returns (pdf_bytes, charts_generated).
+    For reports: trims excess sections if content significantly exceeds target_pages.
+    Returns (pdf_bytes, charts_generated, actual_page_count).
     """
     work_dir = tempfile.mkdtemp(prefix="reportlab_pdf_")
     try:
@@ -1996,11 +2530,77 @@ def process_content_to_pdf(
 
         if output_type == "presentation":
             pdf_bytes = build_presentation_pdf(content_json, work_dir)
+            # Presentation PDF: estimate slides as sections + title/toc/refs/thankyou
+            actual_pages = len(content_json.get("sections", [])) + 3
         else:
-            pdf_bytes = build_report_pdf(content_json, work_dir)
+            # ── Pre-render page-budget enforcement for reports ────────
+            # Estimate total "weight" of content and trim if it clearly
+            # exceeds the target page count.  Each page holds ~8-10
+            # mixed content blocks; sections average 1.5-2 pages each.
+            sections = content_json.get("sections", [])
+            total_blocks = sum(
+                len(s.get("content", [])) for s in sections
+            )
+            # Budget: ~8 blocks per page on average
+            block_budget = target_pages * 8
+            estimated_pages = total_blocks / 8 + len(sections) * 0.5
+
+            if estimated_pages > target_pages * 1.4 or len(sections) > target_pages:
+                log.info(
+                    "Pre-render trim: %d sections / %d blocks "
+                    "(est %.0f pages for %d-page target)",
+                    len(sections), total_blocks,
+                    estimated_pages, target_pages,
+                )
+                # 1) Cap section count
+                max_sections = max(4, target_pages - 1)
+                if len(sections) > max_sections:
+                    keep_head = min(2, len(sections))
+                    keep_tail = min(2, len(sections) - keep_head)
+                    middle = (
+                        sections[keep_head:len(sections) - keep_tail]
+                        if keep_tail else sections[keep_head:]
+                    )
+                    allowed_mid = max(1, max_sections - keep_head - keep_tail)
+                    middle = middle[:allowed_mid]
+                    sections = (
+                        sections[:keep_head]
+                        + middle
+                        + (sections[-keep_tail:] if keep_tail else [])
+                    )
+                    content_json["sections"] = sections
+
+                # 2) Cap blocks per section to budget / sections
+                blocks_per_sec = max(
+                    4, int(block_budget / max(len(sections), 1))
+                )
+                for sec in sections:
+                    blocks = sec.get("content", [])
+                    if len(blocks) > blocks_per_sec:
+                        sec["content"] = (
+                            blocks[: blocks_per_sec - 1] + [blocks[-1]]
+                        )
+
+                # 3) Cap table rows to 5
+                for sec in sections:
+                    for block in sec.get("content", []):
+                        if block.get("type") == "table":
+                            rows = block.get("rows", [])
+                            if len(rows) > 5:
+                                block["rows"] = rows[:5]
+
+                trimmed_blocks = sum(
+                    len(s.get("content", [])) for s in sections
+                )
+                log.info(
+                    "Pre-render trim result: %d sections / %d blocks",
+                    len(sections), trimmed_blocks,
+                )
+
+            pdf_bytes, actual_pages = build_report_pdf(content_json, work_dir)
 
         chart_files = [f for f in os.listdir(work_dir) if f.startswith("chart_")]
-        return pdf_bytes, len(chart_files)
+        return pdf_bytes, len(chart_files), actual_pages
 
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

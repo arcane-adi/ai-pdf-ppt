@@ -36,6 +36,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from typing import TypedDict
@@ -56,6 +57,7 @@ class PythonPDFPipelineState(TypedDict):
     max_tokens: int
     temperature: float
     output_type: str            # "report" | "presentation"
+    num_pages: int              # Requested page/slide count
     # Parallel generation outputs
     content_json_raw: str       # Raw JSON string from Claude
     references_raw: str         # Raw references JSON from Claude
@@ -64,11 +66,13 @@ class PythonPDFPipelineState(TypedDict):
     merged_content: dict        # Parsed and merged content dictionary
     # Rendering
     pdf_bytes: bytes
+    pptx_bytes: bytes           # Used when output_type == "presentation"
     charts_generated: int
+    actual_pages: int           # Actual page/slide count after render
     # Retry tracking
     attempt: int
     max_attempts: int
-    error_type: str             # "none" | "json_parse" | "render_error"
+    error_type: str             # "none" | "json_parse" | "render_error" | "page_count"
     error_details: str
     status: str                 # "pending" | "success" | "failed"
 
@@ -364,7 +368,32 @@ async def validate_node(state: PythonPDFPipelineState) -> dict:
     refs = content.get("references", [])
     if not refs:
         log.warning("[Python PDF] No references found after merge")
-
+    # ── Check strategy section exists ────────────────────────────────────────
+    strategy_found = any(
+        any(p.search(sec.get("title", "")) for p in [
+            re.compile(r"strategic", re.I),
+            re.compile(r"5W1H", re.I),
+            re.compile(r"first.?principles?", re.I),
+            re.compile(r"who.*what.*when|when.*where.*why", re.I),
+        ])
+        for sec in sections
+    )
+    if not strategy_found:
+        log.warning(
+            "[Python PDF · Attempt %d] No strategy section found — "
+            "will retry to get strategic recommendations",
+            state["attempt"],
+        )
+        return {
+            "merged_content": content,
+            "error_type": "json_parse",
+            "error_details": (
+                "Strategic Recommendations / 5W1H section is missing. "
+                "The strategy generation call may have failed. "
+                "Regenerate content including a strategic analysis section."
+            ),
+            "status": "pending",
+        }
     log.info(
         "[Python PDF · Attempt %d] Validation passed — %d sections, %d refs",
         state["attempt"], len(sections), len(refs),
@@ -380,11 +409,27 @@ async def validate_node(state: PythonPDFPipelineState) -> dict:
 # ── Render node ───────────────────────────────────────────────────────────────
 
 async def render_node(state: PythonPDFPipelineState) -> dict:
-    """Render the merged content into PDF using ReportLab."""
-    from reportlab_pdf_generator import process_content_to_pdf
+    """Render merged content into PDF / PPTX.
+
+    **Page-count overflow is handled entirely inside this node** via an
+    instant programmatic trim → re-render loop (up to 5 passes).
+    This avoids expensive Claude re-generation calls — Claude retries are
+    reserved for JSON-parse and render errors only.
+
+    After 5 trim passes the result is accepted regardless of page count
+    (graceful degradation is always better than a 500 error).
+    """
+    import copy
+    from reportlab_pdf_generator import (
+        process_content_to_pdf,
+        trim_content_for_pages,
+    )
 
     attempt = state["attempt"]
     content = state.get("merged_content", {})
+    output_type = state["output_type"]
+    num_pages = state.get("num_pages", 10)
+    max_allowed = num_pages + 3
 
     if not content or state.get("error_type") not in ("none", ""):
         return {
@@ -393,11 +438,66 @@ async def render_node(state: PythonPDFPipelineState) -> dict:
             "error_details": state.get("error_details", "No content to render"),
         }
 
-    log.info("[Python PDF · Attempt %d] Rendering PDF with ReportLab …", attempt)
+    log.info("[Python PDF · Attempt %d] Rendering %s …", attempt, output_type)
 
     try:
-        pdf_bytes, charts_generated = process_content_to_pdf(
-            content, state["output_type"]
+        # ── Presentations → PPTX ─────────────────────────────────────
+        if output_type == "presentation":
+            from reportlab_pdf_generator import build_presentation_pptx
+
+            work_dir = tempfile.mkdtemp(prefix="pptx_")
+            try:
+                pptx_bytes, charts_generated, slide_count = (
+                    build_presentation_pptx(content, work_dir,
+                                            target_slides=num_pages)
+                )
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+            if not pptx_bytes:
+                return {
+                    "error_type": "render_error",
+                    "error_details": "PPTX generation produced empty output",
+                    "status": "pending",
+                }
+
+            # Trim slides if needed (single pass, then accept)
+            if slide_count > max_allowed:
+                log.warning(
+                    "[Python PDF · Attempt %d] Slide count %d > limit %d "
+                    "— trimming sections",
+                    attempt, slide_count, max_allowed,
+                )
+                trimmed = trim_content_for_pages(
+                    content, num_pages, slide_count, pass_num=3,
+                )
+                work_dir2 = tempfile.mkdtemp(prefix="pptx_trim_")
+                try:
+                    pptx_bytes, charts_generated, slide_count = (
+                        build_presentation_pptx(trimmed, work_dir2,
+                                                target_slides=num_pages)
+                    )
+                finally:
+                    shutil.rmtree(work_dir2, ignore_errors=True)
+
+            log.info(
+                "[Python PDF · Attempt %d] ✅ PPTX rendered "
+                "(%d bytes, %d slides, %d charts)",
+                attempt, len(pptx_bytes), slide_count, charts_generated,
+            )
+            return {
+                "pptx_bytes": pptx_bytes,
+                "pdf_bytes": b"",
+                "charts_generated": charts_generated,
+                "actual_pages": slide_count,
+                "error_type": "none",
+                "error_details": "",
+                "status": "success",
+            }
+
+        # ── Reports → PDF ────────────────────────────────────────────
+        pdf_bytes, charts_generated, actual_pages = process_content_to_pdf(
+            content, output_type, target_pages=num_pages,
         )
 
         if not pdf_bytes:
@@ -407,14 +507,51 @@ async def render_node(state: PythonPDFPipelineState) -> dict:
                 "status": "pending",
             }
 
+        # ── Instant trim → re-render loop (NO Claude calls) ──────────
+        if actual_pages > max_allowed:
+            original_pages = actual_pages
+            log.warning(
+                "[Python PDF · Attempt %d] Page count %d > limit %d — "
+                "starting programmatic trim loop …",
+                attempt, actual_pages, max_allowed,
+            )
+            for trim_pass in range(1, 6):
+                trimmed = trim_content_for_pages(
+                    content, num_pages, original_pages, trim_pass,
+                )
+                pdf_bytes, charts_generated, actual_pages = (
+                    process_content_to_pdf(
+                        trimmed, output_type, target_pages=num_pages,
+                    )
+                )
+                log.info(
+                    "[Python PDF · Attempt %d · Trim %d] %d → %d pages "
+                    "(target ≤%d)",
+                    attempt, trim_pass, original_pages, actual_pages,
+                    max_allowed,
+                )
+                if actual_pages <= max_allowed:
+                    break
+
+            # After 5 passes, accept whatever we have.
+            # Graceful degradation > 500 error.
+            if actual_pages > max_allowed:
+                log.warning(
+                    "[Python PDF · Attempt %d] After 5 trim passes still "
+                    "%d pages (limit %d) — accepting gracefully",
+                    attempt, actual_pages, max_allowed,
+                )
+
         log.info(
-            "[Python PDF · Attempt %d] ✅ PDF rendered (%d bytes, %d charts)",
-            attempt, len(pdf_bytes), charts_generated,
+            "[Python PDF · Attempt %d] ✅ PDF rendered "
+            "(%d bytes, %d pages, %d charts)",
+            attempt, len(pdf_bytes), actual_pages, charts_generated,
         )
 
         return {
             "pdf_bytes": pdf_bytes,
             "charts_generated": charts_generated,
+            "actual_pages": actual_pages,
             "error_type": "none",
             "error_details": "",
             "status": "success",
@@ -455,15 +592,19 @@ def evaluate_edge(state: PythonPDFPipelineState) -> str:
 async def retry_node(state: PythonPDFPipelineState) -> dict:
     """
     Re-prompt Claude to fix the JSON content based on the error.
-    
-    For json_parse errors: ask Claude to regenerate valid JSON.
-    For render_error: ask Claude to simplify the content structure.
+
+    - json_parse  → ask Claude to fix the broken JSON
+    - render_error → ask Claude to simplify the content structure
+    - page_count  → should never reach here (handled in render_node),
+                     but as a safety net just bump the attempt counter
+                     and let render_node's trim loop handle it.
     """
     from marketintel_endpoints import _call_claude
 
     attempt = state["attempt"] + 1
     error_type = state.get("error_type", "unknown")
     error_details = state.get("error_details", "Unknown error")
+    num_pages = state.get("num_pages", 10)
 
     log.info(
         "[Python PDF · Attempt %d] Retrying — fixing %s …",
@@ -482,6 +623,7 @@ async def retry_node(state: PythonPDFPipelineState) -> dict:
             "- Fix all JSON syntax errors (missing commas, brackets, quotes)\n"
             "- Ensure all strings are properly escaped\n"
             "- Maintain the same content structure with metadata, sections, references\n"
+            "- MUST include a 'Strategic Recommendations' section with 5W1H analysis\n"
             "- Return ONLY valid JSON — no markdown fences, no explanations\n"
             "- The output must be parseable by json.loads()"
         )
@@ -507,13 +649,30 @@ async def retry_node(state: PythonPDFPipelineState) -> dict:
             "status": "pending",
         }
 
+    elif error_type == "page_count":
+        # Page count is now handled inside render_node via trim loop.
+        # This branch should never fire, but if it does just bump the
+        # attempt so the pipeline can re-render (render_node will trim).
+        log.warning(
+            "[Python PDF · Attempt %d] page_count reached retry_node "
+            "(should not happen) — passing through to re-render",
+            attempt,
+        )
+        return {
+            "attempt": attempt,
+            "error_type": "none",
+            "error_details": "",
+            "status": "pending",
+        }
+
     else:
         # Render error — ask Claude to regenerate simpler content
         fix_prompt = (
-            "The following content caused a PDF rendering error. "
+            "The following content caused a rendering error. "
             "Regenerate the content with simpler structure.\n\n"
             f"=== ERROR ===\n{error_details[:2000]}\n\n"
             f"ORIGINAL REQUEST:\n{state['original_prompt'][:2000]}\n\n"
+            f"TARGET: {num_pages} pages/slides.\n"
             "SIMPLIFICATION REQUIREMENTS:\n"
             "- Use shorter text in paragraphs\n"
             "- Simpler tables (max 5 columns, max 10 rows)\n"

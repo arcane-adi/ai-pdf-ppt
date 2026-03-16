@@ -98,34 +98,58 @@ CHART DATA REQUIREMENTS:
 
 
 def _content_rules(num_pages: int) -> str:
-    """Rules to ensure dense, high-quality content that fills pages."""
-    blocks_per_section = max(8, num_pages)  # more pages = denser sections
+    """Rules to ensure appropriate content density for the target page count."""
+    # Scale content to page target — avoid generating 28 pages for a 10-page request
+    if num_pages <= 10:
+        min_sections, max_sections = max(4, num_pages - 3), min(6, num_pages)
+        blocks_per_section = "5-7"
+        total_blocks_hint = f"{num_pages * 5}-{num_pages * 7}"
+        chart_range, table_range = "3-4", "2-3"
+        table_rows = "3-5"
+        bullet_items = "3-5"
+    elif num_pages <= 20:
+        min_sections, max_sections = max(5, num_pages - 4), min(8, num_pages - 2)
+        blocks_per_section = "6-9"
+        total_blocks_hint = f"{num_pages * 6}-{num_pages * 8}"
+        chart_range, table_range = "4-6", "3-5"
+        table_rows = "4-6"
+        bullet_items = "4-6"
+    else:
+        min_sections, max_sections = max(6, num_pages - 5), min(12, num_pages - 2)
+        blocks_per_section = "8-12"
+        total_blocks_hint = f"{num_pages * 7}-{num_pages * 10}"
+        chart_range, table_range = "5-8", "4-6"
+        table_rows = "4-8"
+        bullet_items = "4-8"
+
     return f"""CONTENT BLOCK RULES (CRITICAL FOR PAGE COUNT):
-- Generate {max(5, num_pages - 2)} to {min(8, num_pages)} major sections of content
-- Each section MUST have {blocks_per_section}-12 content blocks (paragraphs, tables, charts, lists, insights)
-- Every paragraph MUST be 3-5 full sentences (50-100 words) — NO short 1-sentence paragraphs
-- Include at LEAST 4-6 charts across the entire document with realistic data
-- Include at LEAST 3-4 tables with 4+ data rows each (with meaningful column data)
-- Use "key_insight" blocks to highlight critical findings (at least 3 across document)
+- Generate {min_sections} to {max_sections} major sections of content
+- Each section MUST have {blocks_per_section} content blocks (paragraphs, tables, charts, lists, insights)
+- Every paragraph MUST be 3-5 full sentences (50-80 words) — NO short 1-sentence paragraphs
+- Include {chart_range} charts across the entire document with realistic data
+- Include {table_range} tables with {table_rows} data rows each
+- Use "key_insight" blocks to highlight critical findings (at least 2 across document)
 - Mix content types in every section: paragraph + table OR chart + paragraph + bullet_list
-- Each section should be dense enough to fill 1-2 pages of A4 paper
-- Tables should have 4-6 columns and 4-8 rows of data for substantial content
-- Bullet lists should have 4-8 items each with full sentence descriptions
-- TOTAL content blocks across all sections should be at least {num_pages * 8}"""
+- Tables should have 3-5 columns and {table_rows} rows of data
+- Bullet lists should have {bullet_items} items each
+- TOTAL content blocks across all sections: approximately {total_blocks_hint}
+- DO NOT exceed {max_sections + 2} sections — content will be trimmed if too long"""
 
 
 def _completeness_rules(num_pages: int) -> str:
     """Rules to ensure complete JSON output filling the target page count."""
+    approx_blocks = num_pages * 6
     return f"""COMPLETENESS AND PAGE COUNT (CRITICAL):
-- You MUST generate enough content for {num_pages} pages — this requires approximately {num_pages * 8}-{num_pages * 12} total content blocks
-- Each page holds approximately 8-10 content blocks of mixed types
-- Count your content blocks as you write — keep generating until you have enough for {num_pages} pages
+- You MUST generate approximately {approx_blocks} total content blocks for {num_pages} pages
+- Each page holds approximately 5-7 content blocks of mixed types
+- Count your content blocks as you write — stop near {approx_blocks} blocks
 - The JSON MUST be valid — all braces and brackets properly closed
 - Do NOT truncate — if running low on space, reduce detail but COMPLETE the JSON
 - The last character of your output must be the closing brace of the root object
 - A shorter COMPLETE JSON is always better than a longer INCOMPLETE one
 - At ~75% capacity: wrap up remaining sections quickly and close the JSON properly
-- NEVER generate fewer than {max(4, num_pages - 2)} sections"""
+- NEVER generate fewer than {max(3, num_pages - 3)} sections
+- NEVER generate more than {min(10, num_pages + 2)} sections"""
 
 
 # ============================================================================

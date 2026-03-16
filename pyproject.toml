@@ -17,4 +17,5 @@ dependencies = [
     "reportlab>=4.0.0",
     "plotly>=5.18.0",
     "kaleido>=0.2.1",
+    "python-pptx>=1.0.0",
 ]

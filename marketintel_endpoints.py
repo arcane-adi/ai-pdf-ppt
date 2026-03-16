@@ -664,26 +664,40 @@ async def python_code_generate_generic(request: GenericCodeGenerateRequest):
     else:
         effective_max_tokens = 8000
 
-    # System prompt for JSON generation
-    total_blocks = request.num_pages * 9  # ~9 content blocks per page
+    # System prompt for JSON generation — block targets scaled to page count
+    np = request.num_pages
+    if np <= 10:
+        blocks_hint = f"~{np * 5}-{np * 6}"
+        sections_hint = f"{max(4, np - 3)}-{min(6, np)}"
+        blocks_per_section = "5-7"
+    elif np <= 20:
+        blocks_hint = f"~{np * 6}-{np * 7}"
+        sections_hint = f"{max(5, np - 4)}-{min(8, np - 2)}"
+        blocks_per_section = "6-9"
+    else:
+        blocks_hint = f"~{np * 7}-{np * 9}"
+        sections_hint = f"{max(6, np - 5)}-{min(12, np - 2)}"
+        blocks_per_section = "8-12"
+
     system_prompt = f"""You are an expert content architect generating structured JSON for professional PDF reports.
 
 PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
-- You MUST generate enough content for EXACTLY {request.num_pages} {page_type}
-- Each page of a report holds ~8-10 content blocks. Generate ~{total_blocks} total blocks.
-- For reports: 8-12 content blocks per section, {max(5, request.num_pages - 2)}-{min(8, request.num_pages)} sections
+- Target: EXACTLY {request.num_pages} {page_type}
+- Each page holds ~5-7 content blocks. Generate {blocks_hint} total blocks.
+- For reports: {blocks_per_section} content blocks per section, {sections_hint} sections
 - For presentations: 3-5 content blocks per slide, exactly {request.num_pages} sections
-- Every paragraph must be 3-5 full sentences (50-100 words). No short paragraphs.
+- Every paragraph must be 3-5 full sentences (50-80 words). No short paragraphs.
 - Balance content distribution evenly across all sections
+- NEVER exceed {int(np * 7)} total content blocks — excess will be trimmed
 
 STRICT REQUIREMENTS:
 - Output ONLY valid JSON — parseable by json.loads()
 - NO markdown code fences, NO explanations before or after the JSON
 - Include diverse content types: paragraphs, tables, charts, bullet_lists, key_insights, quotes
 - All chart data must have matching labels and realistic numeric values (not 10, 20, 30)
-- Every table must have headers and at least 4 data rows with meaningful data
-- Include 4-6 charts with realistic data spread across the document
-- Tables should have 4-6 columns for substantial content
+- Every table must have headers and 3-5 data rows with meaningful data
+- Include 3-5 charts with realistic data spread across the document
+- Tables should have 3-5 columns
 - The LAST section MUST be "Conclusion" or "Conclusion and Outlook"
 - Ensure the JSON is COMPLETE — all braces and brackets properly closed
 - The LAST character must be the closing brace of the root JSON object"""
@@ -702,12 +716,15 @@ STRICT REQUIREMENTS:
         "max_tokens": effective_max_tokens,
         "temperature": 0.3,
         "output_type": request.output_type,
+        "num_pages": request.num_pages,
         "content_json_raw": "",
         "references_raw": "",
         "strategy_raw": "",
         "merged_content": {},
         "pdf_bytes": b"",
+        "pptx_bytes": b"",
         "charts_generated": 0,
+        "actual_pages": 0,
         "attempt": 1,
         "max_attempts": 3,
         "error_type": "none",
@@ -727,21 +744,45 @@ STRICT REQUIREMENTS:
         raise HTTPException(status_code=500, detail=f"Python PDF pipeline error: {str(e)}")
 
     if result["status"] == "success":
-        log.info(
-            f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
-            f"({len(result['pdf_bytes'])} bytes, {result['charts_generated']} charts)"
-        )
-        return Response(
-            content=result["pdf_bytes"],
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename={request.output_type}_python.pdf",
-                "Content-Length": str(len(result["pdf_bytes"])),
-                "X-Charts-Generated": str(result["charts_generated"]),
-                "X-Pipeline-Attempts": str(result["attempt"]),
-                "X-PDF-Engine": "reportlab",
-            },
-        )
+        # Presentations → PPTX, Reports → PDF
+        if request.output_type == "presentation" and result.get("pptx_bytes"):
+            log.info(
+                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
+                f"(PPTX: {len(result['pptx_bytes'])} bytes, "
+                f"{result.get('actual_pages', '?')} slides, "
+                f"{result['charts_generated']} charts)"
+            )
+            return Response(
+                content=result["pptx_bytes"],
+                media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                headers={
+                    "Content-Disposition": f"attachment; filename=presentation.pptx",
+                    "Content-Length": str(len(result["pptx_bytes"])),
+                    "X-Charts-Generated": str(result["charts_generated"]),
+                    "X-Pipeline-Attempts": str(result["attempt"]),
+                    "X-Slide-Count": str(result.get("actual_pages", 0)),
+                    "X-PDF-Engine": "python-pptx",
+                },
+            )
+        else:
+            log.info(
+                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
+                f"({len(result['pdf_bytes'])} bytes, "
+                f"{result.get('actual_pages', '?')} pages, "
+                f"{result['charts_generated']} charts)"
+            )
+            return Response(
+                content=result["pdf_bytes"],
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"attachment; filename={request.output_type}_python.pdf",
+                    "Content-Length": str(len(result["pdf_bytes"])),
+                    "X-Charts-Generated": str(result["charts_generated"]),
+                    "X-Pipeline-Attempts": str(result["attempt"]),
+                    "X-Page-Count": str(result.get("actual_pages", 0)),
+                    "X-PDF-Engine": "reportlab",
+                },
+            )
     else:
         raise HTTPException(
             status_code=500,
@@ -831,12 +872,15 @@ STRICT REQUIREMENTS:
         "max_tokens": effective_max_tokens,
         "temperature": 0.3,
         "output_type": request.output_type,
+        "num_pages": request.num_pages,
         "content_json_raw": "",
         "references_raw": "",
         "strategy_raw": "",
         "merged_content": {},
         "pdf_bytes": b"",
+        "pptx_bytes": b"",
         "charts_generated": 0,
+        "actual_pages": 0,
         "attempt": 1,
         "max_attempts": 3,
         "error_type": "none",
@@ -856,21 +900,45 @@ STRICT REQUIREMENTS:
         raise HTTPException(status_code=500, detail=f"Python PDF pipeline error: {str(e)}")
 
     if result["status"] == "success":
-        log.info(
-            f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
-            f"({len(result['pdf_bytes'])} bytes, {result['charts_generated']} charts)"
-        )
-        return Response(
-            content=result["pdf_bytes"],
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename={request.company_name}_{request.output_type}_python.pdf",
-                "Content-Length": str(len(result["pdf_bytes"])),
-                "X-Charts-Generated": str(result["charts_generated"]),
-                "X-Pipeline-Attempts": str(result["attempt"]),
-                "X-PDF-Engine": "reportlab",
-            },
-        )
+        # Presentations → PPTX, Reports → PDF
+        if request.output_type == "presentation" and result.get("pptx_bytes"):
+            log.info(
+                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
+                f"(PPTX: {len(result['pptx_bytes'])} bytes, "
+                f"{result.get('actual_pages', '?')} slides, "
+                f"{result['charts_generated']} charts)"
+            )
+            return Response(
+                content=result["pptx_bytes"],
+                media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                headers={
+                    "Content-Disposition": f"attachment; filename={request.company_name}_presentation.pptx",
+                    "Content-Length": str(len(result["pptx_bytes"])),
+                    "X-Charts-Generated": str(result["charts_generated"]),
+                    "X-Pipeline-Attempts": str(result["attempt"]),
+                    "X-Slide-Count": str(result.get("actual_pages", 0)),
+                    "X-PDF-Engine": "python-pptx",
+                },
+            )
+        else:
+            log.info(
+                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
+                f"({len(result['pdf_bytes'])} bytes, "
+                f"{result.get('actual_pages', '?')} pages, "
+                f"{result['charts_generated']} charts)"
+            )
+            return Response(
+                content=result["pdf_bytes"],
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"attachment; filename={request.company_name}_{request.output_type}_python.pdf",
+                    "Content-Length": str(len(result["pdf_bytes"])),
+                    "X-Charts-Generated": str(result["charts_generated"]),
+                    "X-Pipeline-Attempts": str(result["attempt"]),
+                    "X-Page-Count": str(result.get("actual_pages", 0)),
+                    "X-PDF-Engine": "reportlab",
+                },
+            )
     else:
         raise HTTPException(
             status_code=500,
