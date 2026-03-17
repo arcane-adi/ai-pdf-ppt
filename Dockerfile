@@ -34,6 +34,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     "anthropic>=0.84.0" \
     "reportlab>=4.0.0" \
     "plotly>=5.18.0" \
+    "plotly-geo" \
     "kaleido>=0.2.1" \
     "python-pptx>=1.0.0"
 
@@ -42,8 +43,21 @@ FROM python:3.11-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Runtime system packages used by plotting/PDF/image stack.
+# Runtime system packages used by Plotly/Kaleido/Chrome + PDF/image stack.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    libnss3 \
+    libatk1.0-0 \
+    libatk-bridge2.0-0 \
+    libcups2 \
+    libdrm2 \
+    libxkbcommon0 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxrandr2 \
+    libgbm1 \
+    libpango-1.0-0 \
+    libcairo2 \
+    libasound2 \
     libfreetype6 \
     libjpeg62-turbo \
     libpng16-16 \
@@ -58,6 +72,9 @@ WORKDIR /app
 # Copy virtual environment from builder
 COPY --from=builder /app/venv /app/venv
 ENV PATH="/app/venv/bin:$PATH"
+
+# Install Chrome for Plotly/Kaleido in a non-interactive way.
+RUN yes | plotly_get_chrome
 
 # Create non-root user for security
 RUN useradd -m -u 1000 appuser && \
