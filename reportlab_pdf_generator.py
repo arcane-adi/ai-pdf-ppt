@@ -41,8 +41,8 @@ from reportlab.pdfbase.pdfmetrics import registerFontFamily
 # Plotly for chart generation
 import plotly.graph_objects as go
 
-# Azure Storage imports
-from azure.storage.blob import BlobServiceClient
+# GCS Storage imports (shared helper)
+from gcs_storage import download_from_gcs, find_bold_font_in_gcs
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -83,31 +83,13 @@ _ACTIVE_FONT_BOLD = DEFAULT_FONT_BOLD
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Azure Download Helpers (same logic as lualatex_compiler)
+# GCS Download Helpers (logos from assets/, fonts from fonts/)
 # ════════════════════════════════════════════════════════════════════════════
 
-def download_from_azure(container_name: str, blob_name: str, dest_path: str) -> bool:
-    """Download a single blob from Azure Blob Storage."""
-    try:
-        conn = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-        if not conn:
-            log.warning("AZURE_STORAGE_CONNECTION_STRING not configured")
-            return False
-        svc = BlobServiceClient.from_connection_string(conn)
-        blob = svc.get_blob_client(container=container_name, blob=blob_name)
-        with open(dest_path, "wb") as f:
-            f.write(blob.download_blob().readall())
-        log.info("Downloaded %s from Azure container '%s'", blob_name, container_name)
-        return True
-    except Exception as e:
-        log.error("Failed to download %s from Azure: %s", blob_name, e)
-        return False
-
-
 def get_logo(work_dir: str, logo_filename: str) -> Optional[str]:
-    """Download logo from Azure 'assets' container or find locally."""
+    """Download logo from GCS 'assets/' prefix or find locally."""
     dest = os.path.join(work_dir, logo_filename)
-    if download_from_azure("assets", logo_filename, dest):
+    if download_from_gcs("BoardLogos", logo_filename, dest):
         return dest
     for base in (
         os.path.dirname(os.path.abspath(__file__)),
@@ -126,9 +108,9 @@ def get_logo(work_dir: str, logo_filename: str) -> Optional[str]:
 
 
 def get_font(work_dir: str, font_filename: str) -> Optional[str]:
-    """Download font from Azure 'fonts' container or find locally."""
+    """Download font from GCS 'fonts/' prefix or find locally."""
     dest = os.path.join(work_dir, font_filename)
-    if download_from_azure("fonts", font_filename, dest):
+    if download_from_gcs("BoardFonts", font_filename, dest):
         return dest
     for base in (
         os.path.dirname(os.path.abspath(__file__)),
@@ -150,34 +132,13 @@ def get_font(work_dir: str, font_filename: str) -> Optional[str]:
 # Font Registration  (supports font families — regular + bold)
 # ════════════════════════════════════════════════════════════════════════════
 
-def _find_bold_in_azure(font_filename: str) -> Optional[str]:
+def _find_bold_in_gcs(font_filename: str) -> Optional[str]:
     """
-    Check if a bold variant of font_filename exists in Azure 'fonts' container
+    Check if a bold variant of font_filename exists in GCS 'fonts/' prefix
     by listing blobs once (single API call) instead of trying multiple downloads.
-    Returns the blob name if found, else None.
+    Returns the blob name (without 'fonts/' prefix) if found, else None.
     """
-    base, ext = os.path.splitext(font_filename)
-    bold_patterns = {
-        f"{base}_bold{ext}".lower(),
-        f"{base}-bold{ext}".lower(),
-        f"{base}bold{ext}".lower(),
-        f"{base}_Bold{ext}".lower(),
-        f"{base}-Bold{ext}".lower(),
-    }
-    conn = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-    if not conn:
-        return None
-    try:
-        from azure.storage.blob import BlobServiceClient
-        client = BlobServiceClient.from_connection_string(conn)
-        container = client.get_container_client("fonts")
-        for blob in container.list_blobs(name_starts_with=base[:base.find("_")] if "_" in base else base):
-            if blob.name.lower() in bold_patterns:
-                log.info("Found bold font in Azure: %s", blob.name)
-                return blob.name
-    except Exception as e:
-        log.debug("Could not list font blobs in Azure: %s", e)
-    return None
+    return find_bold_font_in_gcs(font_filename)
 
 
 def register_custom_font_family(
@@ -186,7 +147,7 @@ def register_custom_font_family(
     family_name: str = "CustomFont",
 ) -> Tuple[str, str]:
     """
-    Download font (regular + bold if available) from Azure and register
+    Download font (regular + bold if available) from GCS and register
     a ReportLab font family.  Returns (regular_name, bold_name).
     """
     global _ACTIVE_FONT, _ACTIVE_FONT_BOLD
@@ -211,7 +172,7 @@ def register_custom_font_family(
     # Try to find and register bold weight (single list call, not N download attempts)
     bold_name = f"{family_name}-Bold"
     bold_registered = False
-    bold_blob = _find_bold_in_azure(font_filename)
+    bold_blob = _find_bold_in_gcs(font_filename)
     if bold_blob:
         bold_path = get_font(work_dir, bold_blob)
         if bold_path:
@@ -1219,7 +1180,7 @@ def build_report_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
     author      = metadata.get("author", "Market Research Team")
     date_str    = metadata.get("date", datetime.now().strftime("%B %Y"))
     logo_file   = metadata.get("logo_file", "bgsw_logo.png")
-    font_file   = metadata.get("font_file", "bgsw_font.ttf")
+    font_file   = metadata.get("font_file", "BoschSansRegular.ttf")
     header_left = metadata.get("header_left", title[:45])
     footer_left = metadata.get("footer_left", "BGSW/BDO")
 
@@ -1448,7 +1409,7 @@ def build_presentation_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
     author      = metadata.get("author", "Market Research Team")
     date_str    = metadata.get("date", datetime.now().strftime("%B %Y"))
     logo_file   = metadata.get("logo_file", "bgsw_logo.png")
-    font_file   = metadata.get("font_file", "bgsw_font.ttf")
+    font_file   = metadata.get("font_file", "BoschSansRegular.ttf")
     header_left = metadata.get("header_left", title[:40])
     footer_left = metadata.get("footer_left", "BGSW/BDO")
 
@@ -1640,7 +1601,7 @@ def build_presentation_pptx(
     author      = metadata.get("author", "Market Research Team")
     date_str    = metadata.get("date", datetime.now().strftime("%B %Y"))
     logo_file   = metadata.get("logo_file", "bgsw_logo.png")
-    font_file   = metadata.get("font_file", "bgsw_font.ttf")
+    font_file   = metadata.get("font_file", "BoschSansRegular.ttf")
 
     logo_path = get_logo(work_dir, logo_file)
     chart_counter = [0]

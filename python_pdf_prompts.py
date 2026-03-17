@@ -179,7 +179,7 @@ DOCUMENT STRUCTURE (as JSON sections — IN THIS ORDER):
 
 BRANDING (set in metadata):
 - logo_file: "bgsw_logo.png"
-- font_file: "bgsw_font.ttf"
+- font_file: "BoschSansRegular.ttf"
 - author: "BGSW Market Research Team (BGSW/BDO)"
 - footer_left: "BGSW/BDO"
 
@@ -226,7 +226,7 @@ SECTION ORDERING:
 
 BRANDING (set in metadata):
 - logo_file: "bgsw_logo.png"
-- font_file: "bgsw_font.ttf"
+- font_file: "BoschSansRegular.ttf"
 - author: "BGSW Market Research Team (BGSW/BDO)"
 - footer_left: "BGSW/BDO"
 

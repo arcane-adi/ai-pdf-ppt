@@ -92,8 +92,8 @@ def _5w1h_block(subject: str = "the topic") -> str:
 # ============================================================================
 
 def generic_presentation_prompt(prompt_text: str, pages: Optional[int] = None) -> str:
-    """Generic mode presentation prompt (uses bgsw_logo.png and bgsw_font.ttf)."""
-    rules = _lualatex_rules("bgsw_font.ttf", "bgsw_logo.png",
+    """Generic mode presentation prompt (uses bgsw_logo.png and BoschSansRegular.ttf)."""
+    rules = _lualatex_rules("BoschSansRegular.ttf", "bgsw_logo.png",
                             "\\\\documentclass[aspectratio=169]{beamer}")
     charts = _chart_rules_presentation()
     content = _content_rules()
@@ -129,8 +129,8 @@ BRANDING:
 
 
 def generic_report_prompt(prompt_text: str, pages: int, region: str, time_period: str) -> str:
-    """Generic mode report prompt (uses bgsw_logo.png and bgsw_font.ttf)."""
-    rules = _lualatex_rules("bgsw_font.ttf", "bgsw_logo.png",
+    """Generic mode report prompt (uses bgsw_logo.png and BoschSansRegular.ttf)."""
+    rules = _lualatex_rules("BoschSansRegular.ttf", "bgsw_logo.png",
                             "\\\\documentclass[12pt,a4paper]{article}")
     charts = _chart_rules_table_only()
     content = _content_rules()

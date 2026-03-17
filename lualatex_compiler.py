@@ -20,8 +20,8 @@ from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-# Azure Storage imports
-from azure.storage.blob import BlobServiceClient
+# GCS Storage imports (shared helper)
+from gcs_storage import download_multiple_from_gcs
 from dotenv import load_dotenv
 
 import matplotlib
@@ -794,9 +794,9 @@ def extract_logo_filenames(latex_content: str) -> List[str]:
     
     return list(png_files)
 
-def download_multiple_logos_from_azure(work_dir: str, logo_filenames: List[str]) -> dict:
+def download_multiple_logos_from_gcs(work_dir: str, logo_filenames: List[str]) -> dict:
     """
-    Download multiple logos from Azure Blob Storage.
+    Download multiple logos from GCS bucket (assets/ prefix).
     
     Args:
         work_dir: Directory to save the logos
@@ -805,46 +805,11 @@ def download_multiple_logos_from_azure(work_dir: str, logo_filenames: List[str])
     Returns:
         Dictionary mapping filename to success status
     """
-    results = {}
-    
-    try:
-        connection_string = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-        
-        if not connection_string:
-            log.warning("AZURE_STORAGE_CONNECTION_STRING not found in environment variables")
-            return {filename: False for filename in logo_filenames}
-        
-        container_name = "assets"
-        blob_service_client = BlobServiceClient.from_connection_string(connection_string)
-        
-        for logo_filename in logo_filenames:
-            try:
-                blob_client = blob_service_client.get_blob_client(
-                    container=container_name,
-                    blob=logo_filename
-                )
-                
-                dest_logo = os.path.join(work_dir, logo_filename)
-                
-                with open(dest_logo, "wb") as download_file:
-                    download_file.write(blob_client.download_blob().readall())
-                
-                log.info(f"Logo successfully downloaded: {logo_filename}")
-                results[logo_filename] = True
-                
-            except Exception as e:
-                log.error(f"Failed to download {logo_filename}: {str(e)}")
-                results[logo_filename] = False
-        
-        return results
-        
-    except Exception as e:
-        log.error(f"Failed to connect to Azure Blob Storage: {str(e)}")
-        return {filename: False for filename in logo_filenames}
+    return download_multiple_from_gcs("BoardLogos", logo_filenames, work_dir)
 
-def download_multiple_fonts_from_azure(work_dir: str, font_filenames: List[str]) -> dict:
+def download_multiple_fonts_from_gcs(work_dir: str, font_filenames: List[str]) -> dict:
     """
-    Download multiple font files (TTF/OTF) from Azure Blob Storage.
+    Download multiple font files (TTF/OTF) from GCS bucket (fonts/ prefix).
     
     Args:
         work_dir: Directory to save the fonts
@@ -853,42 +818,7 @@ def download_multiple_fonts_from_azure(work_dir: str, font_filenames: List[str])
     Returns:
         Dictionary mapping filename to success status
     """
-    results = {}
-    
-    try:
-        connection_string = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-        
-        if not connection_string:
-            log.warning("AZURE_STORAGE_CONNECTION_STRING not found in environment variables")
-            return {filename: False for filename in font_filenames}
-        
-        container_name = "fonts"  # Fonts stored in 'fonts' container
-        blob_service_client = BlobServiceClient.from_connection_string(connection_string)
-        
-        for font_filename in font_filenames:
-            try:
-                blob_client = blob_service_client.get_blob_client(
-                    container=container_name,
-                    blob=font_filename
-                )
-                
-                dest_font = os.path.join(work_dir, font_filename)
-                
-                with open(dest_font, "wb") as download_file:
-                    download_file.write(blob_client.download_blob().readall())
-                
-                log.info(f"Font successfully downloaded: {font_filename}")
-                results[font_filename] = True
-                
-            except Exception as e:
-                log.error(f"Failed to download font {font_filename}: {str(e)}")
-                results[font_filename] = False
-        
-        return results
-        
-    except Exception as e:
-        log.error(f"Failed to connect to Azure Blob Storage for fonts: {str(e)}")
-        return {filename: False for filename in font_filenames}
+    return download_multiple_from_gcs("BoardFonts", font_filenames, work_dir)
 
 def get_logos_for_latex(work_dir: str, latex_content: str) -> Tuple[int, List[str]]:
     """
@@ -911,14 +841,14 @@ def get_logos_for_latex(work_dir: str, latex_content: str) -> Tuple[int, List[st
     
     log.info(f"Found {len(logo_filenames)} logo reference(s): {', '.join(logo_filenames)}")
     
-    # Try to download from Azure Blob Storage
-    azure_results = download_multiple_logos_from_azure(work_dir, logo_filenames)
+    # Try to download from GCS
+    gcs_results = download_multiple_logos_from_gcs(work_dir, logo_filenames)
     
     found_logos = []
     
     # Check results and try local fallback for failed downloads
     for logo_filename in logo_filenames:
-        if azure_results.get(logo_filename, False):
+        if gcs_results.get(logo_filename, False):
             found_logos.append(logo_filename)
         else:
             # Try local file system fallback
@@ -944,7 +874,7 @@ def get_logos_for_latex(work_dir: str, latex_content: str) -> Tuple[int, List[st
                     break
             
             if not logo_found:
-                log.warning(f"Logo not found in Azure or local locations: {logo_filename}")
+                log.warning(f"Logo not found in GCS or local locations: {logo_filename}")
     
     return len(found_logos), found_logos
 
@@ -969,14 +899,14 @@ def get_fonts_for_latex(work_dir: str, latex_content: str) -> Tuple[int, List[st
     
     log.info(f"Found {len(font_filenames)} font reference(s): {', '.join(font_filenames)}")
     
-    # Try to download from Azure Blob Storage
-    azure_results = download_multiple_fonts_from_azure(work_dir, font_filenames)
+    # Try to download from GCS
+    gcs_results = download_multiple_fonts_from_gcs(work_dir, font_filenames)
     
     found_fonts = []
     
     # Check results and try local fallback for failed downloads
     for font_filename in font_filenames:
-        if azure_results.get(font_filename, False):
+        if gcs_results.get(font_filename, False):
             found_fonts.append(font_filename)
         else:
             # Try local file system fallback
@@ -1002,7 +932,7 @@ def get_fonts_for_latex(work_dir: str, latex_content: str) -> Tuple[int, List[st
                     break
             
             if not font_found:
-                log.warning(f"Font not found in Azure or local locations: {font_filename}")
+                log.warning(f"Font not found in GCS or local locations: {font_filename}")
     
     return len(found_fonts), found_fonts
 

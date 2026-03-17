@@ -291,7 +291,7 @@ async def validate_node(state: PythonPDFPipelineState) -> dict:
     metadata.setdefault("title", "Market Research Report")
     metadata.setdefault("author", "Market Research Team")
     metadata.setdefault("logo_file", "bgsw_logo.png")
-    metadata.setdefault("font_file", "bgsw_font.ttf")
+    metadata.setdefault("font_file", "BoschSansRegular.ttf")
     metadata.setdefault("footer_left", "BGSW/BDO")
 
     # ── Detect raw JSON dumped as paragraph text ─────────────────────────
