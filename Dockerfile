@@ -1,61 +1,28 @@
 # ============================================================================
-# Multi-stage Dockerfile for LuaLaTeX PDF Generation Service
+# Multi-stage Dockerfile for ReportLab PDF Generation Service
 # Optimized for Azure Container Apps deployment
 # ============================================================================
 
-# Stage 1: Base image with TeX Live (LuaLaTeX)
-# NOTE: Ubuntu 22.04 ships with Python 3.10 — no PPA needed.
-FROM ubuntu:22.04 AS tex-base
+# Stage 1: Build Python dependencies
+FROM python:3.11-slim AS builder
 
-# Prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install essential system packages and TeX Live (lualatex + required packages)
-# Using individual texlive packages instead of texlive-full to keep the image
-# smaller and avoid dependency issues with --no-install-recommends.
-RUN apt-get update && apt-get install -y \
-    # TeX Live core + lualatex engine
-    texlive-base \
-    texlive-luatex \
-    texlive-latex-base \
-    texlive-latex-recommended \
-    texlive-latex-extra \
-    texlive-fonts-recommended \
-    texlive-fonts-extra \
-    texlive-pictures \
-    texlive-science \
-    texlive-bibtex-extra \
-    texlive-plain-generic \
-    # Font utilities needed by fontspec / lualatex
-    texlive-font-utils \
-    # System utilities
-    curl \
-    wget \
-    git \
+# Minimal system packages for building Python wheels when needed.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    # Python
-    python3 \
-    python3-venv \
-    python3-dev \
-    python3-pip \
+    gcc \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Ensure 'python' points to python3
-RUN ln -sf /usr/bin/python3 /usr/bin/python
-
-# Stage 2: Application build
-FROM tex-base AS builder
-
 WORKDIR /app
 
-# Copy dependency files first (better layer caching)
-COPY pyproject.toml ./
+# Create virtual environment and install Python dependencies
+RUN python -m venv /app/venv
+ENV PATH="/app/venv/bin:$PATH"
 
-# Create a virtual environment and install Python dependencies
-RUN python3 -m venv /app/venv && \
-    /app/venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    /app/venv/bin/pip install --no-cache-dir \
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir \
     "fastapi>=0.128.0" \
     "httpx>=0.27.0" \
     "pydantic>=2.7.0" \
@@ -64,18 +31,32 @@ RUN python3 -m venv /app/venv && \
     "python-dotenv>=1.0.1" \
     "matplotlib>=3.9.0" \
     "langgraph>=0.2.0" \
-    "google-cloud-storage>=3.0.0"
+    "anthropic>=0.84.0" \
+    "reportlab>=4.0.0" \
+    "plotly>=5.18.0" \
+    "kaleido>=0.2.1" \
+    "python-pptx>=1.0.0"
 
-# Stage 3: Production runtime
-FROM tex-base AS runtime
+# Stage 2: Production runtime
+FROM python:3.11-slim AS runtime
 
-# Set working directory
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Runtime system packages used by plotting/PDF/image stack.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libfreetype6 \
+    libjpeg62-turbo \
+    libpng16-16 \
+    fontconfig \
+    fonts-dejavu-core \
+    curl \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # Copy virtual environment from builder
 COPY --from=builder /app/venv /app/venv
-
-# Put venv on PATH so python3/pip resolve to the venv copies
 ENV PATH="/app/venv/bin:$PATH"
 
 # Create non-root user for security
@@ -111,10 +92,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
 # Expose port
 EXPOSE 8000
 
 # Run the application
-CMD ["python3", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--timeout-graceful-shutdown", "120"]
+CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
