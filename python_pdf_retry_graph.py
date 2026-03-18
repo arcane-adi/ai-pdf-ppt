@@ -123,13 +123,17 @@ async def fan_out_node(state: PythonPDFPipelineState) -> dict:
             "No markdown fences, no commentary — pure JSON. "
             "Ensure the JSON array is COMPLETE — the last character must be ]."
         ),
-        max_tokens=5000,
+        max_tokens=8000,
         temperature=0.4,
     )
 
     # ── Run all three concurrently ────────────────────────────────────────
-    individual_timeout = min(max(120.0, state["max_tokens"] * 0.04), 480.0)
-    gather_timeout = individual_timeout + 60.0
+    # Match the per-call timeout in _call_claude (which now retries
+    # transient errors internally), then add headroom for the gather.
+    individual_timeout = min(max(120.0, state["max_tokens"] * 0.045), 900.0)
+    # Each _call_claude may retry up to 3 times with backoff (max ~30s each),
+    # so give the gather enough headroom on top of the per-call timeout.
+    gather_timeout = individual_timeout + 180.0
 
     try:
         content_raw, refs_raw, strategy_raw = await asyncio.wait_for(
@@ -386,11 +390,10 @@ async def validate_node(state: PythonPDFPipelineState) -> dict:
         )
         return {
             "merged_content": content,
-            "error_type": "json_parse",
+            "error_type": "strategy_missing",
             "error_details": (
                 "Strategic Recommendations / 5W1H section is missing. "
-                "The strategy generation call may have failed. "
-                "Regenerate content including a strategic analysis section."
+                "The strategy generation call may have failed."
             ),
             "status": "pending",
         }
@@ -517,7 +520,7 @@ async def render_node(state: PythonPDFPipelineState) -> dict:
             )
             for trim_pass in range(1, 6):
                 trimmed = trim_content_for_pages(
-                    content, num_pages, original_pages, trim_pass,
+                    content, num_pages, actual_pages, trim_pass,
                 )
                 pdf_bytes, charts_generated, actual_pages = (
                     process_content_to_pdf(
@@ -531,6 +534,15 @@ async def render_node(state: PythonPDFPipelineState) -> dict:
                     max_allowed,
                 )
                 if actual_pages <= max_allowed:
+                    break
+                # Stop trimming if we've already dropped below target
+                min_acceptable = max(num_pages - 3, int(num_pages * 0.7))
+                if actual_pages <= min_acceptable:
+                    log.warning(
+                        "[Python PDF · Attempt %d · Trim %d] Dropped to "
+                        "%d pages (floor %d) — stopping trim",
+                        attempt, trim_pass, actual_pages, min_acceptable,
+                    )
                     break
 
             # After 5 passes, accept whatever we have.
@@ -611,7 +623,38 @@ async def retry_node(state: PythonPDFPipelineState) -> dict:
         attempt, error_type,
     )
 
-    if error_type == "json_parse":
+    if error_type == "strategy_missing":
+        # Strategy section is missing but main content is fine.
+        # Only re-fetch strategy — preserve the good content_json_raw.
+        from python_pdf_prompts import python_strategy_prompt
+        strategy_prompt_text = python_strategy_prompt(state["original_prompt"])
+
+        log.info(
+            "[Python PDF · Attempt %d] Re-fetching strategy only (preserving %d-char content)",
+            attempt, len(state.get("content_json_raw", "")),
+        )
+
+        new_strategy = await _call_claude(
+            prompt=strategy_prompt_text,
+            system_prompt=(
+                "You are a strategy consultant. Output ONLY a valid JSON array of content "
+                "blocks (headings, paragraphs, bullet_lists, tables, key_insights). "
+                "No markdown fences, no commentary — pure JSON. "
+                "Ensure the JSON array is COMPLETE — the last character must be ]."
+            ),
+            max_tokens=8000,
+            temperature=0.4,
+        )
+
+        return {
+            "strategy_raw": new_strategy,
+            "attempt": attempt,
+            "error_type": "none",
+            "error_details": "",
+            "status": "pending",
+        }
+
+    elif error_type == "json_parse":
         # JSON was invalid — ask Claude to fix it
         raw_content = state.get("content_json_raw", "")
         fix_prompt = (

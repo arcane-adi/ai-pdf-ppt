@@ -238,19 +238,111 @@ def _rich_paragraph(text: str, style) -> Paragraph:
 # Plotly Chart Generation
 # ════════════════════════════════════════════════════════════════════════════
 
+# One-time flag: skip Plotly if Chrome/Kaleido is unavailable.
+_PLOTLY_AVAILABLE: Optional[bool] = None
+
+
+def _check_plotly_chrome() -> bool:
+    """Check once whether Plotly can export images (Chrome + Kaleido)."""
+    global _PLOTLY_AVAILABLE
+    if _PLOTLY_AVAILABLE is not None:
+        return _PLOTLY_AVAILABLE
+    try:
+        fig = go.Figure(data=[go.Bar(x=["test"], y=[1])])
+        fig.to_image(format="png", width=100, height=100)
+        _PLOTLY_AVAILABLE = True
+        log.info("Plotly + Chrome/Kaleido available for chart export")
+    except Exception as e:
+        _PLOTLY_AVAILABLE = False
+        log.warning("Plotly chart export unavailable (will use matplotlib): %s", e)
+    return _PLOTLY_AVAILABLE
+
+
+def _normalize_chart_data(chart_data: Dict[str, Any]) -> Tuple[List, List[Dict]]:
+    """Extract and normalize labels + datasets from various Claude chart formats.
+
+    Claude may output chart data in several structures:
+      A) Canonical: {"data": {"labels": [...], "datasets": [{"label": ..., "values": [...]}]}}
+      B) Flat:      {"labels": [...], "datasets": [...]}
+      C) Alt keys:  {"data": {"categories": [...], "series": [...]}}
+      D) Values as "data" per dataset: {"datasets": [{"label": ..., "data": [...]}]}
+
+    Returns (labels, datasets) where each dataset dict is guaranteed to
+    have a "values" key with a numeric list matching the length of labels.
+    """
+    # ── Locate the data mapping ──────────────────────────────────────
+    # Try nested "data" key first, then fall back to chart_data root.
+    data: Dict = chart_data.get("data", {})
+    if not isinstance(data, dict):
+        data = {}
+
+    # ── Extract labels ───────────────────────────────────────────────
+    labels = (
+        data.get("labels")
+        or data.get("categories")
+        or data.get("x")
+        or chart_data.get("labels")
+        or chart_data.get("categories")
+        or chart_data.get("x")
+        or []
+    )
+
+    # ── Extract datasets ─────────────────────────────────────────────
+    raw_datasets = (
+        data.get("datasets")
+        or data.get("series")
+        or chart_data.get("datasets")
+        or chart_data.get("series")
+        or []
+    )
+
+    # Normalise each dataset: accept "values", "data", or "y" as the value array
+    datasets: List[Dict] = []
+    for ds in raw_datasets:
+        if not isinstance(ds, dict):
+            continue
+        vals = ds.get("values") or ds.get("data") or ds.get("y") or []
+        label = ds.get("label") or ds.get("name") or ""
+        # Coerce stringified numbers to floats
+        clean_vals: list = []
+        for v in vals:
+            try:
+                clean_vals.append(float(v))
+            except (ValueError, TypeError):
+                clean_vals.append(0)
+        datasets.append({"label": label, "values": clean_vals})
+
+    # ── Match lengths ────────────────────────────────────────────────
+    if labels and datasets:
+        n = len(labels)
+        for ds in datasets:
+            vs = ds["values"]
+            if len(vs) < n:
+                vs.extend([0] * (n - len(vs)))
+            elif len(vs) > n:
+                ds["values"] = vs[:n]
+
+    return labels, datasets
+
+
 def generate_plotly_chart(chart_data: Dict[str, Any], output_path: str) -> bool:
-    """Generate a chart using Plotly and save as PNG."""
+    """Generate a chart using Plotly and save as PNG.
+    
+    Falls back to matplotlib if Chrome/Kaleido is not available.
+    """
+    # Skip Plotly entirely if Chrome isn't available — go straight to matplotlib.
+    if not _check_plotly_chrome():
+        return _generate_matplotlib_chart_fallback(chart_data, output_path)
+
     try:
         chart_type = chart_data.get("chart_type", "bar").lower()
         title = chart_data.get("title", "")
         x_label = chart_data.get("x_label", "")
         y_label = chart_data.get("y_label", "")
-        data = chart_data.get("data", {})
-        labels = data.get("labels", [])
-        datasets = data.get("datasets", [])
+        labels, datasets = _normalize_chart_data(chart_data)
 
-        if not datasets:
-            log.warning("Chart has no datasets, skipping")
+        if not datasets or not any(ds["values"] for ds in datasets):
+            log.warning("Chart '%s' has no plottable data, skipping", title)
             return False
 
         fig = go.Figure()
@@ -258,16 +350,16 @@ def generate_plotly_chart(chart_data: Dict[str, Any], output_path: str) -> bool:
         if chart_type in ("bar", "column"):
             for i, ds in enumerate(datasets):
                 fig.add_trace(go.Bar(
-                    x=labels, y=ds.get("values", []),
-                    name=ds.get("label", f"Series {i+1}"),
+                    x=labels, y=ds["values"],
+                    name=ds["label"] or f"Series {i+1}",
                     marker_color=PLOTLY_COLORS[i % len(PLOTLY_COLORS)],
                 ))
 
         elif chart_type == "stacked_bar":
             for i, ds in enumerate(datasets):
                 fig.add_trace(go.Bar(
-                    x=labels, y=ds.get("values", []),
-                    name=ds.get("label", f"Series {i+1}"),
+                    x=labels, y=ds["values"],
+                    name=ds["label"] or f"Series {i+1}",
                     marker_color=PLOTLY_COLORS[i % len(PLOTLY_COLORS)],
                 ))
             fig.update_layout(barmode="stack")
@@ -275,15 +367,15 @@ def generate_plotly_chart(chart_data: Dict[str, Any], output_path: str) -> bool:
         elif chart_type == "line":
             for i, ds in enumerate(datasets):
                 fig.add_trace(go.Scatter(
-                    x=labels, y=ds.get("values", []),
+                    x=labels, y=ds["values"],
                     mode="lines+markers",
-                    name=ds.get("label", f"Series {i+1}"),
+                    name=ds["label"] or f"Series {i+1}",
                     line=dict(color=PLOTLY_COLORS[i % len(PLOTLY_COLORS)], width=2.5),
                     marker=dict(size=8),
                 ))
 
         elif chart_type == "pie":
-            values = datasets[0].get("values", []) if datasets else []
+            values = datasets[0]["values"]
             fig.add_trace(go.Pie(
                 labels=labels, values=values,
                 marker=dict(colors=PLOTLY_COLORS[:len(labels)]),
@@ -294,9 +386,9 @@ def generate_plotly_chart(chart_data: Dict[str, Any], output_path: str) -> bool:
         elif chart_type == "scatter":
             for i, ds in enumerate(datasets):
                 fig.add_trace(go.Scatter(
-                    x=labels, y=ds.get("values", []),
+                    x=labels, y=ds["values"],
                     mode="markers",
-                    name=ds.get("label", f"Series {i+1}"),
+                    name=ds["label"] or f"Series {i+1}",
                     marker=dict(color=PLOTLY_COLORS[i % len(PLOTLY_COLORS)], size=10),
                 ))
 
@@ -304,23 +396,23 @@ def generate_plotly_chart(chart_data: Dict[str, Any], output_path: str) -> bool:
             stackgroup = "one" if chart_type == "stacked_area" else None
             for i, ds in enumerate(datasets):
                 fig.add_trace(go.Scatter(
-                    x=labels, y=ds.get("values", []),
+                    x=labels, y=ds["values"],
                     mode="lines",
                     fill="tonexty" if i > 0 else "tozeroy",
-                    name=ds.get("label", f"Series {i+1}"),
+                    name=ds["label"] or f"Series {i+1}",
                     line=dict(color=PLOTLY_COLORS[i % len(PLOTLY_COLORS)]),
                     stackgroup=stackgroup,
                 ))
 
         elif chart_type in ("histogram", "hist"):
-            values = datasets[0].get("values", []) if datasets else []
+            values = datasets[0]["values"]
             fig.add_trace(go.Histogram(x=values, marker_color=PLOTLY_COLORS[0]))
 
         else:
             for i, ds in enumerate(datasets):
                 fig.add_trace(go.Bar(
-                    x=labels, y=ds.get("values", []),
-                    name=ds.get("label", f"Series {i+1}"),
+                    x=labels, y=ds["values"],
+                    name=ds["label"] or f"Series {i+1}",
                     marker_color=PLOTLY_COLORS[i % len(PLOTLY_COLORS)],
                 ))
 
@@ -362,18 +454,17 @@ def _generate_matplotlib_chart_fallback(
 
         chart_type = chart_data.get("chart_type", "bar").lower()
         title = chart_data.get("title", "")
-        data = chart_data.get("data", {})
-        labels = data.get("labels", [])
-        datasets = data.get("datasets", [])
-        if not datasets:
+        labels, datasets = _normalize_chart_data(chart_data)
+        if not datasets or not any(ds["values"] for ds in datasets):
+            log.warning("Matplotlib fallback: no plottable data for '%s'", title)
             return False
 
-        values = datasets[0].get("values", [])
+        values = datasets[0]["values"]
         plt.figure(figsize=(9, 4.8), dpi=200)
 
         if chart_type in ("bar", "column", "stacked_bar"):
-            plt.bar(labels, values, color="#3478bc")
-            plt.xticks(rotation=30, ha="right")
+            plt.bar(range(len(labels)), values, color="#3478bc")
+            plt.xticks(range(len(labels)), labels, rotation=30, ha="right")
         elif chart_type == "line":
             plt.plot(range(len(labels)), values, marker="o", color="#3478bc", linewidth=2)
             plt.xticks(range(len(labels)), labels, rotation=30, ha="right")
@@ -384,8 +475,8 @@ def _generate_matplotlib_chart_fallback(
             plt.scatter(range(len(labels)), values, color="#3478bc")
             plt.xticks(range(len(labels)), labels, rotation=30, ha="right")
         else:
-            plt.bar(labels, values, color="#3478bc")
-            plt.xticks(rotation=30, ha="right")
+            plt.bar(range(len(labels)), values, color="#3478bc")
+            plt.xticks(range(len(labels)), labels, rotation=30, ha="right")
 
         if title:
             plt.title(title, fontsize=13, color="#003366")
@@ -2182,36 +2273,70 @@ def parse_references_json(raw_text: str) -> List[Dict[str, str]]:
 def parse_strategy_json(raw_text: str) -> List[Dict[str, Any]]:
     """Parse strategy section JSON from Claude's output into content blocks.
 
-    Applies truncated-JSON repair if the initial parse fails.
+    Applies multiple recovery strategies including truncated-JSON repair
+    and regex-based block extraction.
     Never falls back to dumping raw JSON as paragraph text.
     """
     text = raw_text.strip()
+    # Strip markdown fences (```json ... ``` or ``` ... ```)
     text = re.sub(r"^```(?:json)?\s*\n?", "", text)
     text = re.sub(r"\n?```\s*$", "", text)
     text = text.strip()
+    # Strip trailing commas before closing brackets
     text = re.sub(r",\s*([}\]])", r"\1", text)
 
     def _extract_blocks(parsed):
         """Convert parsed JSON (list or dict) into a list of content block dicts."""
         if isinstance(parsed, list):
-            # Validate each element is a dict with 'type'
-            return [b for b in parsed if isinstance(b, dict) and "type" in b]
+            blocks = []
+            for b in parsed:
+                if isinstance(b, dict):
+                    # Accept blocks with 'type' or infer type from keys present
+                    if "type" in b:
+                        blocks.append(b)
+                    elif "text" in b and "level" in b:
+                        b["type"] = "heading"
+                        blocks.append(b)
+                    elif "text" in b:
+                        b["type"] = "paragraph"
+                        blocks.append(b)
+                    elif "items" in b:
+                        b["type"] = "bullet_list"
+                        blocks.append(b)
+            return blocks
         if isinstance(parsed, dict):
             if "content" in parsed and isinstance(parsed["content"], list):
                 return _extract_blocks(parsed["content"])
             if "sections" in parsed and isinstance(parsed["sections"], list):
-                return _extract_blocks(parsed["sections"])
+                all_blocks = []
+                for sec in parsed["sections"]:
+                    if isinstance(sec, dict):
+                        if sec.get("title"):
+                            all_blocks.append({"type": "heading", "level": 2, "text": sec["title"]})
+                        if isinstance(sec.get("content"), list):
+                            all_blocks.extend(_extract_blocks(sec["content"]))
+                return all_blocks
+            if "blocks" in parsed and isinstance(parsed["blocks"], list):
+                return _extract_blocks(parsed["blocks"])
             # Dict with key-value pairs → convert to heading+content blocks
             blocks = []
             for key, value in parsed.items():
+                if key in ("metadata", "title", "type"):
+                    continue
                 blocks.append({"type": "heading", "level": 2, "text": str(key)})
                 if isinstance(value, str):
                     blocks.append({"type": "paragraph", "text": value})
                 elif isinstance(value, list):
-                    blocks.append({
-                        "type": "bullet_list",
-                        "items": [str(v) for v in value],
-                    })
+                    if value and isinstance(value[0], dict):
+                        blocks.extend(_extract_blocks(value))
+                    else:
+                        blocks.append({
+                            "type": "bullet_list",
+                            "items": [str(v) for v in value],
+                        })
+                elif isinstance(value, dict):
+                    if value.get("text"):
+                        blocks.append({"type": "paragraph", "text": value["text"]})
             return blocks
         return []
 
@@ -2224,12 +2349,21 @@ def parse_strategy_json(raw_text: str) -> List[Dict[str, Any]]:
     except json.JSONDecodeError:
         pass
 
-    # ── Attempt 2: find the JSON array boundaries ────────────────────────
+    # ── Attempt 2: find the outermost JSON array [ … ] or object { … } ───
     first_bracket = text.find("[")
-    if first_bracket != -1:
-        array_text = text[first_bracket:]
+    first_brace = text.find("{")
+    start = -1
+    if first_bracket != -1 and first_brace != -1:
+        start = min(first_bracket, first_brace)
+    elif first_bracket != -1:
+        start = first_bracket
+    elif first_brace != -1:
+        start = first_brace
+
+    if start != -1:
+        candidate = text[start:]
         try:
-            parsed = json.loads(array_text)
+            parsed = json.loads(candidate)
             blocks = _extract_blocks(parsed)
             if blocks:
                 return blocks
@@ -2238,7 +2372,7 @@ def parse_strategy_json(raw_text: str) -> List[Dict[str, Any]]:
 
     # ── Attempt 3: repair truncated JSON ─────────────────────────────────
     log.warning("Strategy JSON parse failed — attempting repair")
-    repair_target = text[first_bracket:] if first_bracket != -1 else text
+    repair_target = text[start:] if start != -1 else text
     repaired = _repair_truncated_json(repair_target)
     if repaired:
         try:
@@ -2250,8 +2384,47 @@ def parse_strategy_json(raw_text: str) -> List[Dict[str, Any]]:
         except json.JSONDecodeError:
             pass
 
+    # ── Attempt 4: regex extraction of individual JSON objects ────────────
+    # As a last resort, find individual {...} objects that look like content blocks
+    log.warning("Strategy JSON repair failed — trying regex block extraction")
+    block_pattern = re.compile(
+        r'\{\s*"type"\s*:\s*"[^"]+".*?\}', re.DOTALL
+    )
+    extracted_blocks = []
+    for m in block_pattern.finditer(text):
+        try:
+            obj = json.loads(m.group())
+            if isinstance(obj, dict) and "type" in obj:
+                extracted_blocks.append(obj)
+        except json.JSONDecodeError:
+            continue
+    if extracted_blocks:
+        log.info("Strategy JSON regex extraction recovered %d blocks", len(extracted_blocks))
+        return extracted_blocks
+
+    # ── Attempt 5: build blocks from plain text headings + paragraphs ────
+    # If all JSON parsing fails, look for 5W1H headings in plain text
+    heading_re = re.compile(r'^#+\s+(.+)', re.MULTILINE)
+    headings = list(heading_re.finditer(text))
+    if len(headings) >= 3:
+        log.warning("Strategy JSON all parses failed — extracting from markdown headings")
+        fallback_blocks = []
+        for i, hm in enumerate(headings):
+            fallback_blocks.append({"type": "heading", "level": 2, "text": hm.group(1).strip()})
+            start_pos = hm.end()
+            end_pos = headings[i + 1].start() if i + 1 < len(headings) else len(text)
+            body = text[start_pos:end_pos].strip()
+            if body:
+                fallback_blocks.append({"type": "paragraph", "text": body[:500]})
+        if fallback_blocks:
+            log.info("Strategy markdown extraction recovered %d blocks", len(fallback_blocks))
+            return fallback_blocks
+
     # ── Fallback: return empty (NOT raw JSON as text) ────────────────────
-    log.error("Strategy JSON could not be parsed even after repair — returning empty")
+    log.error(
+        "Strategy JSON could not be parsed even after repair — returning empty. "
+        "Raw text starts with: %.200s", text[:200],
+    )
     return []
 
 
@@ -2339,6 +2512,9 @@ def trim_content_for_pages(
       4 — also remove excess charts
       5 — aggressive: minimal blocks, very short text
 
+    All limits scale with target_pages so that a 20-page report keeps
+    proportionally more content than a 10-page report.
+
     Always operates on a **deep copy** — the original dict is never mutated.
     Returns the trimmed content dict.
     """
@@ -2349,16 +2525,22 @@ def trim_content_for_pages(
     if not sections or actual_pages <= target_pages:
         return content
 
-    # Base ratio: what fraction of content to keep
-    keep_ratio = target_pages / max(actual_pages, 1)
-    # Each pass makes trimming ~20 % more aggressive
-    aggression = 1.0 + (pass_num - 1) * 0.20
+    # How far over the target are we?  Only trim the excess.
+    overshoot_ratio = actual_pages / max(target_pages, 1)
+    # keep_ratio: fraction of current content to keep
+    # For modest overshoot (1.3x) keep ~77%;  for 2x keep ~50%
+    keep_ratio = 1.0 / overshoot_ratio
+    # Each pass makes trimming ~15% more aggressive
+    aggression = 1.0 + (pass_num - 1) * 0.15
     keep_ratio = keep_ratio / aggression
-    keep_ratio = max(0.15, min(keep_ratio, 0.95))
+    keep_ratio = max(0.20, min(keep_ratio, 0.95))
+
+    # Scale factor: how much bigger is this report than the 10-page baseline?
+    scale = max(1.0, target_pages / 10.0)
 
     log.info(
-        "[Trim Pass %d] keep_ratio=%.2f  (target=%d, actual=%d, aggression=%.2f)",
-        pass_num, keep_ratio, target_pages, actual_pages, aggression,
+        "[Trim Pass %d] keep_ratio=%.2f  (target=%d, actual=%d, aggression=%.2f, scale=%.1f)",
+        pass_num, keep_ratio, target_pages, actual_pages, aggression, scale,
     )
 
     # ── Classify sections ─────────────────────────────────────────────
@@ -2374,9 +2556,11 @@ def trim_content_for_pages(
             protected_idx.add(i)
 
     # ── Pass 1+: Reduce section count ─────────────────────────────────
+    # For 20 pages, allow up to ~16 sections; for 10 pages, ~9
+    max_target_sections = max(int(target_pages * 0.8), len(protected_idx) + 2)
     target_sect = max(
         len(protected_idx) + 1,
-        int(len(sections) * keep_ratio + 0.5),
+        min(int(len(sections) * keep_ratio + 0.5), max_target_sections),
     )
     if len(sections) > target_sect:
         kept, extra = [], []
@@ -2390,22 +2574,25 @@ def trim_content_for_pages(
 
     # ── Pass 2+: Reduce blocks per section + references ───────────────
     if pass_num >= 2:
-        max_blocks = max(3, int(7 * keep_ratio) + 2)
+        base_blocks = int(7 * scale)
+        max_blocks = max(4, int(base_blocks * keep_ratio) + 2)
         for sec in sections:
             blocks = sec.get("content", [])
             if len(blocks) > max_blocks:
                 sec["content"] = blocks[:max_blocks - 1] + [blocks[-1]]
 
+        base_refs = int(8 * scale)
+        max_refs = max(3, int(base_refs * keep_ratio))
         refs = content.get("references", [])
-        max_refs = max(3, int(8 * keep_ratio))
         if len(refs) > max_refs:
             content["references"] = refs[:max_refs]
 
     # ── Pass 3+: Truncate text + limit table rows ────────────────────
     if pass_num >= 3:
-        max_words = max(20, int(50 * keep_ratio) + 10)
-        max_rows = max(3, int(5 * keep_ratio))
-        max_bullet = max(3, int(5 * keep_ratio))
+        base_words = int(60 * scale)
+        max_words = max(25, int(base_words * keep_ratio) + 10)
+        max_rows = max(3, int(6 * keep_ratio))
+        max_bullet = max(3, int(6 * keep_ratio))
         for sec in sections:
             for block in sec.get("content", []):
                 btype = block.get("type", "")
@@ -2428,7 +2615,7 @@ def trim_content_for_pages(
     # ── Pass 4+: Remove excess charts ────────────────────────────────
     if pass_num >= 4:
         charts_kept = 0
-        max_charts = max(1, int(3 * keep_ratio))
+        max_charts = max(1, int(4 * scale * keep_ratio))
         for sec in sections:
             new_blocks = []
             for block in sec.get("content", []):
@@ -2443,8 +2630,9 @@ def trim_content_for_pages(
 
     # ── Pass 5: Aggressive — minimal blocks, very short text ─────────
     if pass_num >= 5:
-        agg_max_blocks = max(2, int(4 * keep_ratio) + 1)
-        agg_max_words = max(15, int(30 * keep_ratio))
+        agg_base = int(5 * scale)
+        agg_max_blocks = max(3, int(agg_base * keep_ratio) + 1)
+        agg_max_words = max(20, int(40 * scale * keep_ratio))
         for sec in sections:
             blocks = sec.get("content", [])
             if len(blocks) > agg_max_blocks:
@@ -2496,25 +2684,27 @@ def process_content_to_pdf(
         else:
             # ── Pre-render page-budget enforcement for reports ────────
             # Estimate total "weight" of content and trim if it clearly
-            # exceeds the target page count.  Each page holds ~8-10
+            # exceeds the target page count.  Each page holds ~6-8
             # mixed content blocks; sections average 1.5-2 pages each.
             sections = content_json.get("sections", [])
             total_blocks = sum(
                 len(s.get("content", [])) for s in sections
             )
-            # Budget: ~8 blocks per page on average
-            block_budget = target_pages * 8
-            estimated_pages = total_blocks / 8 + len(sections) * 0.5
+            # Budget: ~7 blocks per page on average
+            blocks_per_page = 7
+            block_budget = target_pages * blocks_per_page
+            estimated_pages = total_blocks / blocks_per_page + len(sections) * 0.5
 
-            if estimated_pages > target_pages * 1.4 or len(sections) > target_pages:
+            # Only pre-trim if we're significantly over (> 60% overshoot)
+            if estimated_pages > target_pages * 1.6:
                 log.info(
                     "Pre-render trim: %d sections / %d blocks "
                     "(est %.0f pages for %d-page target)",
                     len(sections), total_blocks,
                     estimated_pages, target_pages,
                 )
-                # 1) Cap section count
-                max_sections = max(4, target_pages - 1)
+                # 1) Cap section count — scale with target
+                max_sections = max(4, int(target_pages * 0.85))
                 if len(sections) > max_sections:
                     keep_head = min(2, len(sections))
                     keep_tail = min(2, len(sections) - keep_head)
@@ -2533,7 +2723,7 @@ def process_content_to_pdf(
 
                 # 2) Cap blocks per section to budget / sections
                 blocks_per_sec = max(
-                    4, int(block_budget / max(len(sections), 1))
+                    5, int(block_budget / max(len(sections), 1))
                 )
                 for sec in sections:
                     blocks = sec.get("content", [])
@@ -2542,13 +2732,13 @@ def process_content_to_pdf(
                             blocks[: blocks_per_sec - 1] + [blocks[-1]]
                         )
 
-                # 3) Cap table rows to 5
+                # 3) Cap table rows to 6
                 for sec in sections:
                     for block in sec.get("content", []):
                         if block.get("type") == "table":
                             rows = block.get("rows", [])
-                            if len(rows) > 5:
-                                block["rows"] = rows[:5]
+                            if len(rows) > 6:
+                                block["rows"] = rows[:6]
 
                 trimmed_blocks = sum(
                     len(s.get("content", [])) for s in sections

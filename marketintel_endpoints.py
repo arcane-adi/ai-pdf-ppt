@@ -283,17 +283,22 @@ async def _call_claude(
 ) -> str:
     """
     Call Azure Anthropic Claude API to generate text.
-    
+
+    Uses **streaming mode** for large token budgets (≥ 8 000) so that the
+    Azure gateway sees data flowing and does not kill the connection at
+    its ~300 s idle timeout.  Smaller requests use the normal non-streaming
+    path for simplicity.
+
     Args:
         prompt: The user prompt to send to Claude
         system_prompt: Optional system prompt to guide Claude's behavior
         model: Optional model name (defaults to env variable or default model)
         max_tokens: Maximum tokens in response
         temperature: Generation temperature
-        
+
     Returns:
         The generated text from Claude
-        
+
     Raises:
         HTTPException: If the API call fails
     """
@@ -302,13 +307,13 @@ async def _call_claude(
     deployment = model or os.getenv("ANTHROPIC_DEPLOYMENT", "claude-sonnet-4-5-saarathi02")
     api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("AZURE_OPENAI_API_KEY")
     version = os.getenv("ANTHROPIC_VERSION", "2023-06-01")
-    
+
     if not endpoint:
         raise HTTPException(status_code=500, detail="ANTHROPIC_ENDPOINT not configured")
-    
+
     if not api_key:
         raise HTTPException(status_code=500, detail="API key not configured")
-    
+
     # Build the messages URL from any supported base format:
     #   1) https://.../anthropic/v1/messages
     #   2) https://.../anthropic/v1
@@ -323,7 +328,7 @@ async def _call_claude(
         messages_url = f"{endpoint}/v1/messages"
     else:
         messages_url = f"{endpoint}/anthropic/v1/messages"
-    
+
     # Build headers
     headers = {
         "content-type": "application/json",
@@ -332,75 +337,189 @@ async def _call_claude(
     }
     if version:
         headers["anthropic-version"] = version
-    
+
     # Build request payload
     payload = {
-    "model": deployment,
-    "max_tokens": max_tokens or 100,
-    "temperature": temperature,
-    "messages": [
-        {
-            "role": "user",
-            "content": prompt
-        }
-    ]
-}
+        "model": deployment,
+        "max_tokens": max_tokens or 100,
+        "temperature": temperature,
+        "messages": [
+            {
+                "role": "user",
+                "content": prompt,
+            }
+        ],
+    }
 
-    
     # Add system prompt if provided
     if system_prompt:
         payload["system"] = system_prompt
-    
-    log.info(f"Calling Claude API at {messages_url} with model {deployment}, max_tokens={max_tokens}")
-    
-    # Scale timeout with token budget (was previously inverted for large requests).
-    # 500-2000 tokens -> 120s, 8000 -> 320s, 10000 -> 400s, cap at 480s.
-    timeout_seconds = min(max(120.0, max_tokens * 0.04), 480.0)
-    
-    try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.post(
-                messages_url,
-                headers=headers,
-                json=payload
-            )
-            
-            if response.status_code == 200:
-                result = response.json()
-                
-                # Extract text from response
-                if "content" in result and len(result["content"]) > 0:
-                    text = result["content"][0].get("text", "")
-                    log.info(f"Claude API call successful, received {len(text)} characters")
-                    return text
-                else:
-                    raise HTTPException(
-                        status_code=500,
-                        detail="Claude API returned empty content"
-                    )
+
+    # Use streaming for large token budgets to avoid the Azure gateway
+    # ~300 s idle-connection timeout (kills non-streaming calls > ~5 min).
+    use_streaming = max_tokens >= 8000
+
+    if use_streaming:
+        payload["stream"] = True
+
+    log.info(
+        "Calling Claude API at %s with model %s, max_tokens=%d%s",
+        messages_url, deployment, max_tokens,
+        " (streaming)" if use_streaming else "",
+    )
+
+    # Scale timeout with token budget.
+    # Streaming keeps the connection alive but we still need a generous
+    # upper bound for the full generation time.
+    timeout_seconds = min(max(120.0, max_tokens * 0.045), 900.0)
+
+    # Retry transient errors (server disconnect, read errors) with backoff.
+    max_retries = 3
+    last_exc: Optional[Exception] = None
+
+    for retry_attempt in range(max_retries + 1):
+        try:
+            if use_streaming:
+                text = await _call_claude_streaming(
+                    messages_url, headers, payload, timeout_seconds,
+                )
             else:
-                error_detail = f"Claude API error: {response.status_code}"
+                text = await _call_claude_non_streaming(
+                    messages_url, headers, payload, timeout_seconds,
+                )
+            log.info("Claude API call successful, received %d characters", len(text))
+            return text
+
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as e:
+            last_exc = e
+            log.warning(
+                "Claude API transient error (attempt %d/%d): %s",
+                retry_attempt + 1, max_retries, e,
+            )
+        except httpx.TimeoutException as e:
+            last_exc = e
+            log.warning(
+                "Claude API timeout (attempt %d/%d): %s",
+                retry_attempt + 1, max_retries, e,
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            log.exception("Unexpected error calling Claude API: %s", e)
+            raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
+
+        # If we still have retries left, back off and try again
+        if retry_attempt < max_retries:
+            backoff = min(30.0, (2 ** retry_attempt) * 5)
+            log.info("Retrying Claude API call in %.0fs …", backoff)
+            await asyncio.sleep(backoff)
+        else:
+            # Exhausted all retries
+            if isinstance(last_exc, httpx.TimeoutException):
+                raise HTTPException(status_code=504, detail="Claude API request timed out after retries")
+            elif isinstance(last_exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Claude API server disconnected after {max_retries} retries: {last_exc}",
+                )
+            elif isinstance(last_exc, httpx.ConnectError):
+                raise HTTPException(status_code=503, detail="Could not connect to Claude API after retries")
+            else:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Claude API failed after {max_retries} retries: {last_exc}",
+                )
+
+
+async def _call_claude_streaming(
+    url: str, headers: dict, payload: dict, timeout_seconds: float,
+) -> str:
+    """Execute an Anthropic streaming request and reassemble the full text.
+
+    The response is a stream of Server-Sent Events (SSE).  We only care
+    about ``content_block_delta`` events whose delta type is ``text_delta``.
+    """
+    collected_text: list[str] = []
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_seconds, connect=60.0),
+    ) as client:
+        async with client.stream("POST", url, headers=headers, json=payload) as resp:
+            if resp.status_code != 200:
+                # Read the body so we can report the error
+                await resp.aread()
+                error_detail = f"Claude API error: {resp.status_code}"
                 try:
-                    error_data = response.json()
+                    error_data = resp.json()
                     if "error" in error_data:
-                        error_detail = f"{error_detail} - {error_data['error'].get('message', 'Unknown error')}"
-                except:
-                    error_detail = f"{error_detail} - {response.text[:200]}"
-                
+                        error_detail += f" - {error_data['error'].get('message', 'Unknown error')}"
+                except Exception:
+                    error_detail += f" - {resp.text[:200]}"
                 log.error(error_detail)
-                raise HTTPException(status_code=response.status_code, detail=error_detail)
-                
-    except httpx.TimeoutException as e:
-        log.error(f"Claude API timeout: {e}")
-        raise HTTPException(status_code=504, detail="Claude API request timed out")
-    except httpx.ConnectError as e:
-        log.error(f"Claude API connection error: {e}")
-        raise HTTPException(status_code=503, detail="Could not connect to Claude API")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.exception(f"Unexpected error calling Claude API: {e}")
-        raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
+                if resp.status_code == 529:
+                    raise httpx.ReadError("API overloaded (529)")
+                raise HTTPException(status_code=resp.status_code, detail=error_detail)
+
+            # Parse SSE events line by line
+            async for line in resp.aiter_lines():
+                line = line.strip()
+                if not line or line.startswith("event:"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[len("data:"):].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                etype = event.get("type", "")
+
+                if etype == "content_block_delta":
+                    delta = event.get("delta", {})
+                    if delta.get("type") == "text_delta":
+                        collected_text.append(delta.get("text", ""))
+
+                elif etype == "error":
+                    err_msg = event.get("error", {}).get("message", "Unknown streaming error")
+                    log.error("Claude streaming error event: %s", err_msg)
+                    raise HTTPException(status_code=500, detail=f"Claude streaming error: {err_msg}")
+
+    full_text = "".join(collected_text)
+    if not full_text:
+        raise HTTPException(status_code=500, detail="Claude API streaming returned empty content")
+    return full_text
+
+
+async def _call_claude_non_streaming(
+    url: str, headers: dict, payload: dict, timeout_seconds: float,
+) -> str:
+    """Execute a normal (non-streaming) Anthropic request."""
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_seconds, connect=60.0),
+    ) as client:
+        response = await client.post(url, headers=headers, json=payload)
+
+        if response.status_code == 200:
+            result = response.json()
+            if "content" in result and len(result["content"]) > 0:
+                return result["content"][0].get("text", "")
+            raise HTTPException(status_code=500, detail="Claude API returned empty content")
+
+        elif response.status_code == 529:
+            raise httpx.ReadError("API overloaded (529)")
+
+        error_detail = f"Claude API error: {response.status_code}"
+        try:
+            error_data = response.json()
+            if "error" in error_data:
+                error_detail += f" - {error_data['error'].get('message', 'Unknown error')}"
+        except Exception:
+            error_detail += f" - {response.text[:200]}"
+        log.error(error_detail)
+        raise HTTPException(status_code=response.status_code, detail=error_detail)
 
 
 

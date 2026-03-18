@@ -73,13 +73,15 @@ WORKDIR /app
 COPY --from=builder /app/venv /app/venv
 ENV PATH="/app/venv/bin:$PATH"
 
-# Install Chrome for Plotly/Kaleido in a non-interactive way.
-RUN yes | plotly_get_chrome
-
 # Create non-root user for security
 RUN useradd -m -u 1000 appuser && \
     mkdir -p /app/temp /app/outputs /app/fonts /app/logos && \
     chown -R appuser:appuser /app
+
+# Install Chrome for Plotly/Kaleido as appuser (so it lands in appuser's home).
+USER appuser
+RUN yes | plotly_get_chrome
+USER root
 
 # Copy application code
 COPY --chown=appuser:appuser main.py .
