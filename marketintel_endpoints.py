@@ -6,12 +6,14 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
+import time
 from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field ,conint
 
 from company_data_constants import get_company_data
@@ -268,6 +270,83 @@ class GenericCodeGenerateRequest(BaseModel):
 
 # Store expanded prompts by session_id
 prompt_build_store: Dict[str, str] = {}
+
+# ── Async task store for long-running PDF/PPTX generation ──────────────────
+# Each entry: {"status": "processing"|"done"|"error", "started_at": float,
+#              "file_bytes": bytes, "media_type": str, "filename": str,
+#              "detail": str, "charts_generated": int, "pipeline_attempts": int,
+#              "page_count": int}
+_pdf_tasks: Dict[str, Dict[str, Any]] = {}
+
+# Auto-cleanup: discard finished tasks older than this (seconds).
+_TASK_TTL = 600  # 10 minutes
+
+
+def _cleanup_stale_tasks() -> None:
+    """Remove finished tasks older than _TASK_TTL."""
+    now = time.time()
+    stale = [
+        tid for tid, t in _pdf_tasks.items()
+        if t["status"] in ("done", "error") and now - t["started_at"] > _TASK_TTL
+    ]
+    for tid in stale:
+        _pdf_tasks.pop(tid, None)
+
+
+async def _run_pdf_pipeline(task_id: str, pipeline, initial_state: dict,
+                            output_type: str, filename_prefix: str) -> None:
+    """Run the Python PDF pipeline in the background and store the result."""
+    try:
+        result = await pipeline.ainvoke(initial_state)
+    except asyncio.CancelledError:
+        _pdf_tasks[task_id].update(status="error", detail="Request cancelled")
+        return
+    except Exception as exc:
+        log.exception("[Python PDF] Pipeline error for task %s", task_id)
+        _pdf_tasks[task_id].update(
+            status="error", detail=f"Pipeline error: {str(exc)[:500]}"
+        )
+        return
+
+    if result["status"] != "success":
+        _pdf_tasks[task_id].update(
+            status="error",
+            detail=(
+                f"Generation failed after {result['attempt']} attempts: "
+                f"{result['error_details'][:500]}"
+            ),
+        )
+        return
+
+    # ── Determine file type ──────────────────────────────────────────
+    if output_type == "presentation" and result.get("pptx_bytes"):
+        file_bytes = result["pptx_bytes"]
+        media = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        fname = f"{filename_prefix}.pptx"
+        pages = result.get("actual_pages", 0)
+        log.info(
+            "[Python PDF] Task %s succeeded — PPTX %d bytes, %s slides, %d charts",
+            task_id, len(file_bytes), pages, result["charts_generated"],
+        )
+    else:
+        file_bytes = result["pdf_bytes"]
+        media = "application/pdf"
+        fname = f"{filename_prefix}.pdf"
+        pages = result.get("actual_pages", 0)
+        log.info(
+            "[Python PDF] Task %s succeeded — PDF %d bytes, %d pages, %d charts",
+            task_id, len(file_bytes), pages, result["charts_generated"],
+        )
+
+    _pdf_tasks[task_id].update(
+        status="done",
+        file_bytes=file_bytes,
+        media_type=media,
+        filename=fname,
+        charts_generated=result["charts_generated"],
+        pipeline_attempts=result["attempt"],
+        page_count=pages,
+    )
 
 
 # ============================================================================
@@ -851,65 +930,21 @@ STRICT REQUIREMENTS:
         "status": "pending",
     }
 
-    try:
-        result = await python_pdf_pipeline.ainvoke(initial_state)
-    except asyncio.CancelledError:
-        log.warning("[Python PDF] Pipeline cancelled")
-        raise HTTPException(status_code=503, detail="Request cancelled — server is shutting down")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.exception("[Python PDF] Pipeline error")
-        raise HTTPException(status_code=500, detail=f"Python PDF pipeline error: {str(e)}")
+    # ── Launch pipeline as a background task ──────────────────────────
+    # Returns immediately with a task_id.  Client polls /python-pdf-status
+    # and downloads from /python-pdf-download when ready.
+    _cleanup_stale_tasks()
+    task_id = uuid.uuid4().hex
+    _pdf_tasks[task_id] = {"status": "processing", "started_at": time.time()}
 
-    if result["status"] == "success":
-        # Presentations → PPTX, Reports → PDF
-        if request.output_type == "presentation" and result.get("pptx_bytes"):
-            log.info(
-                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
-                f"(PPTX: {len(result['pptx_bytes'])} bytes, "
-                f"{result.get('actual_pages', '?')} slides, "
-                f"{result['charts_generated']} charts)"
-            )
-            return Response(
-                content=result["pptx_bytes"],
-                media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                headers={
-                    "Content-Disposition": f"attachment; filename=presentation.pptx",
-                    "Content-Length": str(len(result["pptx_bytes"])),
-                    "X-Charts-Generated": str(result["charts_generated"]),
-                    "X-Pipeline-Attempts": str(result["attempt"]),
-                    "X-Slide-Count": str(result.get("actual_pages", 0)),
-                    "X-PDF-Engine": "python-pptx",
-                },
-            )
-        else:
-            log.info(
-                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
-                f"({len(result['pdf_bytes'])} bytes, "
-                f"{result.get('actual_pages', '?')} pages, "
-                f"{result['charts_generated']} charts)"
-            )
-            return Response(
-                content=result["pdf_bytes"],
-                media_type="application/pdf",
-                headers={
-                    "Content-Disposition": f"attachment; filename={request.output_type}_python.pdf",
-                    "Content-Length": str(len(result["pdf_bytes"])),
-                    "X-Charts-Generated": str(result["charts_generated"]),
-                    "X-Pipeline-Attempts": str(result["attempt"]),
-                    "X-Page-Count": str(result.get("actual_pages", 0)),
-                    "X-PDF-Engine": "reportlab",
-                },
-            )
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"Python PDF generation failed after {result['attempt']} attempts: "
-                f"{result['error_details'][:500]}"
-            ),
+    asyncio.create_task(
+        _run_pdf_pipeline(
+            task_id, python_pdf_pipeline, initial_state,
+            request.output_type, f"{request.output_type}_python",
         )
+    )
+
+    return JSONResponse({"task_id": task_id, "status": "processing"})
 
 
 @router.post("/python-codegen-company")
@@ -1007,65 +1042,94 @@ STRICT REQUIREMENTS:
         "status": "pending",
     }
 
-    try:
-        result = await python_pdf_pipeline.ainvoke(initial_state)
-    except asyncio.CancelledError:
-        log.warning("[Python PDF] Pipeline cancelled")
-        raise HTTPException(status_code=503, detail="Request cancelled — server is shutting down")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.exception("[Python PDF] Pipeline error")
-        raise HTTPException(status_code=500, detail=f"Python PDF pipeline error: {str(e)}")
+    # ── Launch pipeline as a background task ──────────────────────────
+    _cleanup_stale_tasks()
+    task_id = uuid.uuid4().hex
+    _pdf_tasks[task_id] = {"status": "processing", "started_at": time.time()}
 
-    if result["status"] == "success":
-        # Presentations → PPTX, Reports → PDF
-        if request.output_type == "presentation" and result.get("pptx_bytes"):
-            log.info(
-                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
-                f"(PPTX: {len(result['pptx_bytes'])} bytes, "
-                f"{result.get('actual_pages', '?')} slides, "
-                f"{result['charts_generated']} charts)"
-            )
-            return Response(
-                content=result["pptx_bytes"],
-                media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                headers={
-                    "Content-Disposition": f"attachment; filename={request.company_name}_presentation.pptx",
-                    "Content-Length": str(len(result["pptx_bytes"])),
-                    "X-Charts-Generated": str(result["charts_generated"]),
-                    "X-Pipeline-Attempts": str(result["attempt"]),
-                    "X-Slide-Count": str(result.get("actual_pages", 0)),
-                    "X-PDF-Engine": "python-pptx",
-                },
-            )
-        else:
-            log.info(
-                f"[Python PDF] Pipeline succeeded on attempt {result['attempt']} "
-                f"({len(result['pdf_bytes'])} bytes, "
-                f"{result.get('actual_pages', '?')} pages, "
-                f"{result['charts_generated']} charts)"
-            )
-            return Response(
-                content=result["pdf_bytes"],
-                media_type="application/pdf",
-                headers={
-                    "Content-Disposition": f"attachment; filename={request.company_name}_{request.output_type}_python.pdf",
-                    "Content-Length": str(len(result["pdf_bytes"])),
-                    "X-Charts-Generated": str(result["charts_generated"]),
-                    "X-Pipeline-Attempts": str(result["attempt"]),
-                    "X-Page-Count": str(result.get("actual_pages", 0)),
-                    "X-PDF-Engine": "reportlab",
-                },
-            )
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"Python PDF generation failed after {result['attempt']} attempts: "
-                f"{result['error_details'][:500]}"
-            ),
+    asyncio.create_task(
+        _run_pdf_pipeline(
+            task_id, python_pdf_pipeline, initial_state,
+            request.output_type,
+            f"{request.company_name}_{request.output_type}_python",
         )
+    )
+
+    return JSONResponse({"task_id": task_id, "status": "processing"})
+
+
+# ============================================================================
+# STATUS + DOWNLOAD ENDPOINTS  (serves both generic and company tasks)
+# ============================================================================
+
+@router.get("/python-pdf-status/{task_id}")
+async def python_pdf_status(task_id: str):
+    """Poll the status of a running Python PDF/PPTX generation task.
+
+    Returns:
+        - ``{"status": "processing"}`` while the pipeline is running.
+        - ``{"status": "done", "filename": "...", ...}`` when the file is ready.
+        - ``{"status": "error", "detail": "..."}`` on failure.
+    """
+    task = _pdf_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found or expired")
+
+    if task["status"] == "processing":
+        elapsed = int(time.time() - task["started_at"])
+        return JSONResponse({"status": "processing", "elapsed_seconds": elapsed})
+
+    if task["status"] == "error":
+        return JSONResponse(
+            {"status": "error", "detail": task.get("detail", "Unknown error")},
+            status_code=500,
+        )
+
+    # status == "done"
+    return JSONResponse({
+        "status": "done",
+        "filename": task["filename"],
+        "media_type": task["media_type"],
+        "charts_generated": task.get("charts_generated", 0),
+        "pipeline_attempts": task.get("pipeline_attempts", 0),
+        "page_count": task.get("page_count", 0),
+    })
+
+
+@router.get("/python-pdf-download/{task_id}")
+async def python_pdf_download(task_id: str):
+    """Download the generated PDF/PPTX file.
+
+    Returns the raw binary with the correct Content-Type so that the browser
+    triggers a file download automatically.
+    """
+    task = _pdf_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found or expired")
+
+    if task["status"] == "processing":
+        raise HTTPException(status_code=202, detail="File is still being generated")
+
+    if task["status"] == "error":
+        raise HTTPException(status_code=500, detail=task.get("detail", "Generation failed"))
+
+    file_bytes = task["file_bytes"]
+    filename = task["filename"]
+    media_type = task["media_type"]
+
+    return Response(
+        content=file_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(len(file_bytes)),
+            "X-Charts-Generated": str(task.get("charts_generated", 0)),
+            "X-Pipeline-Attempts": str(task.get("pipeline_attempts", 0)),
+            "X-Page-Count": str(task.get("page_count", 0)),
+            "X-PDF-Engine": "reportlab",
+        },
+    )
+
 
 @router.post("/codegen-company")
 async def code_generate_company(request: CompanyCodeGenerateRequest):

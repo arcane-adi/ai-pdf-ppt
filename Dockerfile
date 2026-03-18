@@ -78,9 +78,14 @@ RUN useradd -m -u 1000 appuser && \
     mkdir -p /app/temp /app/outputs /app/fonts /app/logos && \
     chown -R appuser:appuser /app
 
-# Install Chrome for Plotly/Kaleido as appuser (so it lands in appuser's home).
+# Install Chromium system-wide for Plotly/Kaleido chart export.
+# Fallback: if the system package exists use it; otherwise use plotly_get_chrome.
+RUN apt-get update && apt-get install -y --no-install-recommends chromium \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
+    || true
+# Also run plotly_get_chrome as appuser in case the apt package isn't available.
 USER appuser
-RUN yes | plotly_get_chrome
+RUN yes | plotly_get_chrome || true
 USER root
 
 # Copy application code

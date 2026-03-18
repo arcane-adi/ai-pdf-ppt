@@ -243,10 +243,35 @@ _PLOTLY_AVAILABLE: Optional[bool] = None
 
 
 def _check_plotly_chrome() -> bool:
-    """Check once whether Plotly can export images (Chrome + Kaleido)."""
+    """Check once whether Plotly can export images (Chrome + Kaleido).
+
+    First performs a fast filesystem check for the Chrome binary;
+    only falls through to a real render test when the binary exists.
+    """
     global _PLOTLY_AVAILABLE
     if _PLOTLY_AVAILABLE is not None:
         return _PLOTLY_AVAILABLE
+
+    # ── Fast pre-check: look for Chrome binary before attempting render ──
+    import shutil
+    chrome_found = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chrome")
+    if not chrome_found:
+        # Also check common Kaleido / Playwright download locations
+        import pathlib
+        home = pathlib.Path.home()
+        candidate_dirs = [
+            home / ".cache" / "ms-playwright",
+            home / ".cache" / "chromium",
+            home / ".local" / "share" / "pyppeteer",
+        ]
+        chrome_found = any(d.exists() and any(d.rglob("chrome*")) for d in candidate_dirs)
+
+    if not chrome_found:
+        _PLOTLY_AVAILABLE = False
+        log.warning("Chrome binary not found — Plotly chart export disabled (using matplotlib)")
+        return _PLOTLY_AVAILABLE
+
+    # ── Chrome binary seems present — validate with a tiny render ──
     try:
         fig = go.Figure(data=[go.Bar(x=["test"], y=[1])])
         fig.to_image(format="png", width=100, height=100)
