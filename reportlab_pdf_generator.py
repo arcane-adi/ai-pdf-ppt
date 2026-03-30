@@ -41,7 +41,7 @@ from reportlab.pdfbase.pdfmetrics import registerFontFamily
 # Plotly for chart generation
 import plotly.graph_objects as go
 
-# GCS Storage imports (shared helper)
+# Azure Blob Storage imports (shared helper)
 from gcs_storage import download_from_gcs, find_bold_font_in_gcs
 from dotenv import load_dotenv
 
@@ -1732,14 +1732,16 @@ def build_presentation_pptx(
     WHITE      = RGBColor(0xFF, 0xFF, 0xFF)
 
     # ── Trim sections to target_slides ───────────────────────────────
-    # Each section = 1 content slide.  Extra slides: title + TOC + refs + thank you = ~3-4
-    max_content_slides = target_slides  # target is content slides only
-    if len(sections) > max_content_slides + 2:
+    # target_slides = user's desired TOTAL slide count.
+    # Overhead: title(1) + TOC(1) + references(1) + thank-you(1) = 4
+    overhead_slides = 2 + (1 if references else 0) + 1  # title + TOC + refs? + thank-you
+    max_content_slides = max(4, target_slides - overhead_slides + 2)
+    if len(sections) > max_content_slides:
         log.info(
-            "Trimming sections from %d to %d for %d-slide target",
-            len(sections), max_content_slides, target_slides,
+            "Trimming sections from %d to %d for %d-slide target "
+            "(%d overhead slides)",
+            len(sections), max_content_slides, target_slides, overhead_slides,
         )
-        # Keep head (1-2), trim middle, keep tail (1-2)
         keep_head = min(2, len(sections))
         keep_tail = min(2, len(sections) - keep_head)
         middle = sections[keep_head:len(sections) - keep_tail] if keep_tail else sections[keep_head:]
@@ -1833,192 +1835,341 @@ def build_presentation_pptx(
     # TABLE OF CONTENTS SLIDE
     # ════════════════════════════════════════════════════════════════
     slide = prs.slides.add_slide(blank_layout)
+
+    # Left decorative accent strip
+    accent_strip = slide.shapes.add_shape(
+        1, Inches(0), Inches(0), Inches(0.35), Inches(7.5),
+    )
+    accent_strip.fill.solid()
+    accent_strip.fill.fore_color.rgb = PRIMARY
+    accent_strip.line.fill.background()
+
     _add_textbox(
-        slide, Inches(0.8), Inches(0.4), Inches(11.733), Inches(0.8),
-        "Table of Contents", font_size=28, bold=True, color=PRIMARY,
+        slide, Inches(0.8), Inches(0.3), Inches(11.733), Inches(0.8),
+        "Table of Contents", font_size=30, bold=True, color=PRIMARY,
         alignment=PP_ALIGN.LEFT,
     )
-    _add_accent_bar(slide, Inches(0.8), Inches(1.15), Inches(4), Pt(4))
+    _add_accent_bar(slide, Inches(0.8), Inches(1.1), Inches(4), Pt(4))
 
-    toc_text = ""
-    for i, sec in enumerate(sections, 1):
-        toc_text += f"{i}. {sec.get('title', f'Section {i}')}\n"
+    # Render each section as a numbered card-style row
+    toc_top = 1.5
+    num_sections = len(sections)
+    available_h = 5.3  # inches available for TOC items
+    row_h = min(0.7, available_h / max(num_sections, 1))
+    row_gap = min(0.12, (available_h - row_h * num_sections) / max(num_sections, 1))
 
-    _add_textbox(
-        slide, Inches(1.2), Inches(1.5), Inches(11), Inches(5.5),
-        toc_text.strip(), font_size=16, color=DARK_TEXT,
-    )
+    for i, sec in enumerate(sections):
+        y = toc_top + i * (row_h + row_gap)
+        sec_title = sec.get("title", f"Section {i + 1}")
+
+        # Number circle/badge
+        badge = slide.shapes.add_shape(
+            1, Inches(1.0), Inches(y + 0.05),
+            Inches(0.45), Inches(row_h - 0.1),
+        )
+        badge.fill.solid()
+        badge.fill.fore_color.rgb = PRIMARY
+        badge.line.fill.background()
+        btf = badge.text_frame
+        btf.word_wrap = False
+        bp = btf.paragraphs[0]
+        bp.text = f"{i + 1:02d}"
+        bp.font.size = Pt(14)
+        bp.font.bold = True
+        bp.font.color.rgb = WHITE
+        bp.alignment = PP_ALIGN.CENTER
+
+        # Section title
+        _add_textbox(
+            slide, Inches(1.65), Inches(y),
+            Inches(9.5), Inches(row_h),
+            sec_title, font_size=16, bold=False, color=DARK_TEXT,
+        )
+
+        # Subtle separator line
+        if i < num_sections - 1:
+            sep = slide.shapes.add_shape(
+                1, Inches(1.0), Inches(y + row_h + row_gap * 0.3),
+                Inches(10.2), Pt(1),
+            )
+            sep.fill.solid()
+            sep.fill.fore_color.rgb = RGBColor(0xDD, 0xDD, 0xDD)
+            sep.line.fill.background()
 
     # ════════════════════════════════════════════════════════════════
-    # CONTENT SLIDES
+    # CONTENT SLIDES — layout constants (in inches)
     # ════════════════════════════════════════════════════════════════
+    _C_TOP        = 1.3     # first content element y-position
+    _C_LEFT       = 0.8
+    _C_WIDTH      = 11.733
+    _S_BOTTOM     = 6.8     # max y before footer area
+    _ELEM_GAP     = 0.15    # vertical gap between elements
+
+    def _est_text_h(text, font_pt, width_in):
+        """Estimate rendered text height in inches from char count."""
+        if not text:
+            return 0.3
+        chars_per_line = max(1, int(width_in * 72 / (font_pt * 0.55)))
+        lines = sum(max(1, -(-len(p) // chars_per_line))
+                     for p in text.split("\n"))
+        return lines * font_pt * 1.4 / 72 + 0.08
+
+    def _new_content_slide(title_text, continuation=False):
+        """Create a content slide with a section title header."""
+        sl = prs.slides.add_slide(blank_layout)
+        label = title_text + " (cont.)" if continuation else title_text
+        if label:
+            _add_textbox(
+                sl, Inches(_C_LEFT), Inches(0.3),
+                Inches(_C_WIDTH), Inches(0.7),
+                label, font_size=26, bold=True, color=PRIMARY,
+            )
+            _add_accent_bar(
+                sl, Inches(_C_LEFT), Inches(0.95), Inches(3.5), Pt(3),
+            )
+        return sl
+
+    def _estimate_block_height(block):
+        """Pre-estimate a block's height in inches (without rendering)."""
+        btype = block.get("type", "paragraph")
+        if btype == "paragraph":
+            text = block.get("text", "")
+            return max(_est_text_h(text, 14, _C_WIDTH), 0.4) if text else 0
+        elif btype == "heading":
+            text = block.get("text", "")
+            fsize = 22 if block.get("level", 2) <= 2 else 18
+            return max(_est_text_h(text, fsize, _C_WIDTH), 0.35) if text else 0
+        elif btype in ("bullet_list", "numbered_list"):
+            items = block.get("items", [])[:8]
+            if not items:
+                return 0
+            item_w = _C_WIDTH - 0.3
+            return sum(max(_est_text_h(it, 13, item_w), 0.22) for it in items) + 0.1
+        elif btype == "table":
+            headers = block.get("headers", [])
+            rows = block.get("rows", [])
+            if not headers and not rows:
+                return 0
+            total_rows = (1 if headers else 0) + min(len(rows), 6)
+            return 0.38 * total_rows + 0.15
+        elif btype == "chart":
+            return 3.8
+        elif btype == "key_insight":
+            text = block.get("text", "")
+            return max(_est_text_h(f"KEY INSIGHT: {text}", 13, _C_WIDTH - 0.3), 0.5) if text else 0
+        elif btype == "quote":
+            text = block.get("text", "")
+            return max(_est_text_h(f'"{text}"', 14, _C_WIDTH - 1.0), 0.4) if text else 0
+        return 0.4
+
     for section in sections:
-        slide = prs.slides.add_slide(blank_layout)
         section_title = section.get("title", "")
         section_content = section.get("content", [])
 
-        # Section title
-        if section_title:
-            _add_textbox(
-                slide, Inches(0.8), Inches(0.3), Inches(11.733), Inches(0.7),
-                section_title, font_size=26, bold=True, color=PRIMARY,
-            )
-            _add_accent_bar(slide, Inches(0.8), Inches(0.95), Inches(3.5), Pt(3))
+        # Pre-pass: estimate total content height to calculate even spacing
+        block_heights = [_estimate_block_height(b) for b in section_content]
+        non_zero = [(i, h) for i, h in enumerate(block_heights) if h > 0]
+        total_content_h = sum(h for _, h in non_zero)
+        available_h = _S_BOTTOM - _C_TOP
+        num_blocks = len(non_zero)
 
-        # Content area starting position
-        current_top = Inches(1.3)
-        content_left = Inches(0.8)
-        content_width = Inches(11.733)
-        slide_bottom = Inches(6.8)
+        if num_blocks > 0 and total_content_h < available_h * 0.85:
+            extra_space = available_h - total_content_h
+            elem_gap = min(0.5, extra_space / (num_blocks + 1))
+            start_offset = elem_gap * 0.4
+        else:
+            elem_gap = _ELEM_GAP
+            start_offset = 0
+
+        slide = _new_content_slide(section_title)
+        cur_y = _C_TOP + start_offset
 
         for block in section_content:
-            if current_top >= slide_bottom:
-                break  # Don't overflow the slide
-
             block_type = block.get("type", "paragraph")
 
             if block_type == "paragraph":
                 text = block.get("text", "")
-                if text:
-                    tf = _add_textbox(
-                        slide, content_left, current_top, content_width, Inches(1),
-                        text, font_size=14, color=DARK_TEXT,
-                    )
-                    current_top += Inches(0.7)
+                if not text:
+                    continue
+                est_h = max(_est_text_h(text, 14, _C_WIDTH), 0.4)
+                if cur_y + est_h > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                _add_textbox(
+                    slide, Inches(_C_LEFT), Inches(cur_y),
+                    Inches(_C_WIDTH), Inches(est_h),
+                    text, font_size=14, color=DARK_TEXT,
+                )
+                cur_y += est_h + elem_gap
 
             elif block_type == "heading":
                 text = block.get("text", "")
+                if not text:
+                    continue
                 level = block.get("level", 2)
-                if text:
-                    fsize = 22 if level <= 2 else 18
-                    _add_textbox(
-                        slide, content_left, current_top, content_width, Inches(0.5),
-                        text, font_size=fsize, bold=True, color=SECONDARY,
-                    )
-                    current_top += Inches(0.5)
+                fsize = 22 if level <= 2 else 18
+                est_h = max(_est_text_h(text, fsize, _C_WIDTH), 0.35)
+                if cur_y + est_h > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                _add_textbox(
+                    slide, Inches(_C_LEFT), Inches(cur_y),
+                    Inches(_C_WIDTH), Inches(est_h),
+                    text, font_size=fsize, bold=True, color=SECONDARY,
+                )
+                cur_y += est_h + elem_gap
 
             elif block_type in ("bullet_list", "numbered_list"):
                 items = block.get("items", [])
-                if items:
-                    txBox = slide.shapes.add_textbox(
-                        content_left + Inches(0.3), current_top,
-                        content_width - Inches(0.3), Inches(2),
-                    )
-                    tf = txBox.text_frame
-                    tf.word_wrap = True
-                    for j, item in enumerate(items[:8]):  # limit items per slide
-                        p = tf.add_paragraph() if j > 0 else tf.paragraphs[0]
-                        prefix = f"{j+1}. " if block_type == "numbered_list" else "• "
-                        p.text = f"{prefix}{item}"
-                        p.font.size = Pt(13)
-                        p.font.color.rgb = DARK_TEXT
-                        p.space_after = Pt(4)
-                    current_top += Inches(0.35 * min(len(items), 8))
+                if not items:
+                    continue
+                items = items[:8]
+                item_width = _C_WIDTH - 0.3
+                total_h = sum(
+                    max(_est_text_h(it, 13, item_width), 0.22) for it in items
+                ) + 0.1
+                if cur_y + total_h > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                txBox = slide.shapes.add_textbox(
+                    Inches(_C_LEFT + 0.3), Inches(cur_y),
+                    Inches(item_width), Inches(total_h),
+                )
+                tf = txBox.text_frame
+                tf.word_wrap = True
+                for j, item in enumerate(items):
+                    p = tf.add_paragraph() if j > 0 else tf.paragraphs[0]
+                    prefix = f"{j+1}. " if block_type == "numbered_list" else "\u2022 "
+                    p.text = f"{prefix}{item}"
+                    p.font.size = Pt(13)
+                    p.font.color.rgb = DARK_TEXT
+                    p.space_after = Pt(4)
+                cur_y += total_h + elem_gap
 
             elif block_type == "table":
                 headers = block.get("headers", [])
                 rows = block.get("rows", [])
-                if headers or rows:
-                    num_cols = max(len(headers), max((len(r) for r in rows), default=0))
-                    if num_cols == 0:
-                        continue
-                    num_rows_display = min(len(rows), 6)  # limit rows for slide readability
-                    total_rows = (1 if headers else 0) + num_rows_display
+                if not headers and not rows:
+                    continue
+                num_cols = max(len(headers), max((len(r) for r in rows), default=0))
+                if num_cols == 0:
+                    continue
+                num_rows_display = min(len(rows), 6)
+                total_rows = (1 if headers else 0) + num_rows_display
+                row_h = 0.38
+                table_h = row_h * total_rows + 0.15
+                if cur_y + table_h > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                tbl = slide.shapes.add_table(
+                    total_rows, num_cols,
+                    Inches(_C_LEFT), Inches(cur_y),
+                    Inches(_C_WIDTH), Inches(row_h * total_rows),
+                )
+                table = tbl.table
 
-                    tbl = slide.shapes.add_table(
-                        total_rows, num_cols,
-                        content_left, current_top,
-                        content_width, Inches(0.4 * total_rows),
-                    )
-                    table = tbl.table
+                row_idx = 0
+                if headers:
+                    for c, h in enumerate(headers[:num_cols]):
+                        cell = table.cell(0, c)
+                        cell.text = str(h)
+                        for paragraph in cell.text_frame.paragraphs:
+                            paragraph.font.size = Pt(11)
+                            paragraph.font.bold = True
+                            paragraph.font.color.rgb = WHITE
+                        cell.fill.solid()
+                        cell.fill.fore_color.rgb = PRIMARY
+                    row_idx = 1
 
-                    row_idx = 0
-                    if headers:
-                        for c, h in enumerate(headers[:num_cols]):
-                            cell = table.cell(0, c)
-                            cell.text = str(h)
-                            for paragraph in cell.text_frame.paragraphs:
-                                paragraph.font.size = Pt(11)
-                                paragraph.font.bold = True
-                                paragraph.font.color.rgb = WHITE
+                for r_i, row in enumerate(rows[:num_rows_display]):
+                    for c, val in enumerate(row[:num_cols]):
+                        cell = table.cell(row_idx, c)
+                        cell.text = str(val)
+                        for paragraph in cell.text_frame.paragraphs:
+                            paragraph.font.size = Pt(10)
+                            paragraph.font.color.rgb = DARK_TEXT
+                        if r_i % 2 == 1:
                             cell.fill.solid()
-                            cell.fill.fore_color.rgb = PRIMARY
-                        row_idx = 1
+                            cell.fill.fore_color.rgb = RGBColor(0xF5, 0xF8, 0xFC)
+                    row_idx += 1
 
-                    for r_i, row in enumerate(rows[:num_rows_display]):
-                        for c, val in enumerate(row[:num_cols]):
-                            cell = table.cell(row_idx, c)
-                            cell.text = str(val)
-                            for paragraph in cell.text_frame.paragraphs:
-                                paragraph.font.size = Pt(10)
-                                paragraph.font.color.rgb = DARK_TEXT
-                            if r_i % 2 == 1:
-                                cell.fill.solid()
-                                cell.fill.fore_color.rgb = RGBColor(0xF5, 0xF8, 0xFC)
-                        row_idx += 1
-
-                    current_top += Inches(0.4 * total_rows + 0.2)
+                cur_y += table_h + elem_gap
 
             elif block_type == "chart":
                 chart_counter[0] += 1
                 chart_path = os.path.join(work_dir, f"chart_{chart_counter[0]}.png")
-                if generate_plotly_chart(block, chart_path):
-                    try:
-                        slide.shapes.add_picture(
-                            chart_path,
-                            content_left + Inches(1), current_top,
-                            Inches(9.5), Inches(4.5),
-                        )
-                        current_top += Inches(4.7)
-                    except Exception as e:
-                        log.error("Failed to embed chart in PPTX: %s", e)
+                if not generate_plotly_chart(block, chart_path):
+                    continue
+                remaining = _S_BOTTOM - cur_y
+                chart_h = min(3.8, max(2.5, remaining - 0.2))
+                chart_w = chart_h * 2.0
+                if cur_y + chart_h + 0.2 > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                    remaining = _S_BOTTOM - cur_y
+                    chart_h = min(3.8, remaining - 0.2)
+                    chart_w = chart_h * 2.0
+                x_offset = (_C_WIDTH - chart_w) / 2 + _C_LEFT
+                try:
+                    slide.shapes.add_picture(
+                        chart_path,
+                        Inches(x_offset), Inches(cur_y),
+                        Inches(chart_w), Inches(chart_h),
+                    )
+                    cur_y += chart_h + elem_gap
+                except Exception as e:
+                    log.error("Failed to embed chart in PPTX: %s", e)
 
             elif block_type == "key_insight":
                 text = block.get("text", "")
-                if text:
-                    # Colored box for key insight
-                    shape = slide.shapes.add_shape(
-                        1,  # Rectangle
-                        content_left, current_top,
-                        content_width, Inches(0.8),
-                    )
-                    shape.fill.solid()
-                    shape.fill.fore_color.rgb = LIGHT_BG
-                    shape.line.color.rgb = PRIMARY
-                    shape.line.width = Pt(1.5)
+                if not text:
+                    continue
+                est_h = max(_est_text_h(f"KEY INSIGHT: {text}", 13, _C_WIDTH - 0.3), 0.5)
+                if cur_y + est_h > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                shape = slide.shapes.add_shape(
+                    1,  # Rectangle
+                    Inches(_C_LEFT), Inches(cur_y),
+                    Inches(_C_WIDTH), Inches(est_h),
+                )
+                shape.fill.solid()
+                shape.fill.fore_color.rgb = LIGHT_BG
+                shape.line.color.rgb = PRIMARY
+                shape.line.width = Pt(1.5)
 
-                    tf = shape.text_frame
-                    tf.word_wrap = True
-                    p = tf.paragraphs[0]
-                    p.text = f"KEY INSIGHT: {text}"
-                    p.font.size = Pt(13)
-                    p.font.bold = True
-                    p.font.color.rgb = PRIMARY
-                    current_top += Inches(1)
+                tf = shape.text_frame
+                tf.word_wrap = True
+                p = tf.paragraphs[0]
+                p.text = f"KEY INSIGHT: {text}"
+                p.font.size = Pt(13)
+                p.font.bold = True
+                p.font.color.rgb = PRIMARY
+                cur_y += est_h + elem_gap
 
             elif block_type == "quote":
                 text = block.get("text", "")
-                if text:
-                    _add_textbox(
-                        slide, content_left + Inches(0.5), current_top,
-                        content_width - Inches(1), Inches(0.8),
-                        f'"{text}"', font_size=14, color=GRAY_TEXT,
-                    )
-                    current_top += Inches(0.9)
+                if not text:
+                    continue
+                q_text = f'"{text}"'
+                q_width = _C_WIDTH - 1.0
+                est_h = max(_est_text_h(q_text, 14, q_width), 0.4)
+                if cur_y + est_h > _S_BOTTOM:
+                    slide = _new_content_slide(section_title, continuation=True)
+                    cur_y = _C_TOP
+                _add_textbox(
+                    slide, Inches(_C_LEFT + 0.5), Inches(cur_y),
+                    Inches(q_width), Inches(est_h),
+                    q_text, font_size=14, color=GRAY_TEXT,
+                )
+                cur_y += est_h + elem_gap
 
     # ════════════════════════════════════════════════════════════════
-    # REFERENCES SLIDE
+    # REFERENCES SLIDE(S)
     # ════════════════════════════════════════════════════════════════
     if references:
-        slide = prs.slides.add_slide(blank_layout)
-        _add_textbox(
-            slide, Inches(0.8), Inches(0.4), Inches(11.733), Inches(0.7),
-            "References", font_size=28, bold=True, color=PRIMARY,
-        )
-        _add_accent_bar(slide, Inches(0.8), Inches(1.05), Inches(3), Pt(3))
-
-        ref_texts = []
-        for i, ref in enumerate(references[:15], 1):  # max 15 refs on one slide
+        all_ref_texts = []
+        for i, ref in enumerate(references[:20], 1):
             ref_text = (
                 f"[{i}] {ref.get('author', 'Unknown')}. "
                 f"({ref.get('year', 'n.d.')}). "
@@ -2027,12 +2178,22 @@ def build_presentation_pptx(
             source = ref.get("source", "")
             if source:
                 ref_text += f" {source}."
-            ref_texts.append(ref_text)
+            all_ref_texts.append(ref_text)
 
-        _add_textbox(
-            slide, Inches(0.8), Inches(1.4), Inches(11.733), Inches(5.5),
-            "\n".join(ref_texts), font_size=11, color=DARK_TEXT,
-        )
+        refs_per_slide = 8
+        for chunk_start in range(0, len(all_ref_texts), refs_per_slide):
+            chunk = all_ref_texts[chunk_start:chunk_start + refs_per_slide]
+            slide = prs.slides.add_slide(blank_layout)
+            label = "References" if chunk_start == 0 else "References (cont.)"
+            _add_textbox(
+                slide, Inches(0.8), Inches(0.4), Inches(11.733), Inches(0.7),
+                label, font_size=28, bold=True, color=PRIMARY,
+            )
+            _add_accent_bar(slide, Inches(0.8), Inches(1.05), Inches(3), Pt(3))
+            _add_textbox(
+                slide, Inches(0.8), Inches(1.4), Inches(11.733), Inches(5.3),
+                "\n".join(chunk), font_size=11, color=DARK_TEXT,
+            )
 
     # ════════════════════════════════════════════════════════════════
     # THANK YOU SLIDE

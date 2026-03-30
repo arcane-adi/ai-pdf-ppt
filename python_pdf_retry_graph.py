@@ -432,7 +432,7 @@ async def render_node(state: PythonPDFPipelineState) -> dict:
     content = state.get("merged_content", {})
     output_type = state["output_type"]
     num_pages = state.get("num_pages", 10)
-    max_allowed = num_pages + 3
+    max_allowed = (num_pages + 6) if output_type == "presentation" else (num_pages + 3)
 
     if not content or state.get("error_type") not in ("none", ""):
         return {

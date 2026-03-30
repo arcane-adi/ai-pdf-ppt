@@ -1,18 +1,18 @@
 """
-GCS (Google Cloud Storage) connectivity test & reusable helper.
+Azure Blob Storage connectivity test & reusable helper.
 
 Credentials resolution (in order):
-  1. GOOGLE_APPLICATION_CREDENTIALS env var (if already set)
-  2. rbprj-*.json file in the repo / app root directory
-  3. Application Default Credentials (gcloud auth, metadata server, etc.)
+  1. Service Principal — AZURE_CLIENT_ID + AZURE_TENANT_ID + AZURE_CLIENT_SECRET
+  2. User-assigned Managed Identity — AZURE_MANAGED_IDENTITY_CLIENT_ID
+  3. DefaultAzureCredential (system-assigned MI, CLI, etc.)
 
 Production deployment (Docker on Azure Container Apps):
-  - The JSON key file is copied into the image at build time.
-  - Set env var  GCS_BUCKET_NAME=saarthifileshare
-  - NO proxy or Bosch CA hacks needed — Azure has direct internet access.
+  - Set env vars for Azure AD auth (service principal or managed identity).
+  - Set AZURE_STORAGE_ACCOUNT_URL and AZURE_STORAGE_CONTAINER_NAME.
+  - NO GCS key files or proxy hacks needed — Azure has direct access.
 
 Local development:
-  - Keep the JSON key file in the repo root.
+  - Configure Azure AD credentials in .env or use az login.
   - The Bosch corporate proxy intercepts SSL, so we inject the Bosch CA
     bundle if we detect it on disk.
 """
@@ -24,70 +24,97 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# ── Auto-detect GCS service-account JSON in the repo root ─────────────────
-_REPO_DIR = Path(__file__).resolve().parent
-_KEY_PATTERN = "rbprj-*.json"
-
-if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-    _matches = sorted(_REPO_DIR.glob(_KEY_PATTERN))
-    if _matches:
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(_matches[0])
-        print(f"[auto] Using GCS key: {_matches[0].name}")
-
 # ── SSL fix — only needed behind Bosch corporate proxy ───────────────────
-# In production (Docker on Azure) these paths won't exist → silently skipped.
 _BOSCH_CA_PATHS = [
-    r"C:\Users\HWB2KOR\.conda\envs\am-saarathi-dev\Library\ssl\cacert.pem",
-    os.path.expanduser("~/.conda/envs/am-saarathi-dev/Library/ssl/cacert.pem"),
-    "/etc/ssl/certs/ca-certificates.crt",  # Linux fallback
+    Path.home() / ".conda/envs/am-saarathi-dev/Library/ssl/cacert.pem",
+    Path("/etc/ssl/certs/ca-certificates.crt"),
 ]
 for _ca in _BOSCH_CA_PATHS:
-    if os.path.exists(_ca):
-        os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca)
-        os.environ.setdefault("SSL_CERT_FILE", _ca)
-        print(f"[local] Using CA bundle: {_ca}")
+    if _ca.exists():
+        ca_str = str(_ca)
+        os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_str)
+        os.environ.setdefault("SSL_CERT_FILE", ca_str)
+        print(f"[local] Using CA bundle: {ca_str}")
         break
 
-from google.cloud import storage
+from azure.storage.blob import BlobServiceClient
+from azure.identity import (
+    ClientSecretCredential,
+    DefaultAzureCredential,
+    ManagedIdentityCredential,
+)
 
 
-def get_gcs_client() -> storage.Client:
-    """
-    Create a GCS client.
+def _build_credential():
+    """Pick the best Azure AD credential for the current environment."""
+    client_id = os.getenv("AZURE_CLIENT_ID")
+    tenant_id = os.getenv("AZURE_TENANT_ID")
+    client_secret = os.getenv("AZURE_CLIENT_SECRET")
 
-    Auth resolution order (google-cloud-storage SDK default):
-      1. GOOGLE_APPLICATION_CREDENTIALS env var → service-account JSON file
-      2. Application Default Credentials (gcloud auth, metadata server, etc.)
-    """
-    return storage.Client()
+    if all([client_id, tenant_id, client_secret]):
+        print(f"[auth] Using Service Principal (client_id={client_id})")
+        return ClientSecretCredential(
+            tenant_id=tenant_id,
+            client_id=client_id,
+            client_secret=client_secret,
+        )
+
+    mi_client_id = os.getenv("AZURE_MANAGED_IDENTITY_CLIENT_ID")
+    if mi_client_id:
+        print(f"[auth] Using User-Assigned Managed Identity (client_id={mi_client_id})")
+        return ManagedIdentityCredential(client_id=mi_client_id)
+
+    print("[auth] Using DefaultAzureCredential (system-assigned MI / fallback chain)")
+    return DefaultAzureCredential()
 
 
-def get_bucket(client: storage.Client, bucket_name: str | None = None) -> storage.Bucket:
-    """Return a Bucket handle; defaults to GCS_BUCKET_NAME env var."""
-    bucket_name = bucket_name or os.getenv("GCS_BUCKET_NAME")
-    if not bucket_name:
-        raise ValueError("GCS_BUCKET_NAME not set")
-    return client.bucket(bucket_name)
+def get_blob_service_client() -> BlobServiceClient:
+    """Create an Azure BlobServiceClient."""
+    account_url = os.getenv(
+        "AZURE_STORAGE_ACCOUNT_URL",
+        "https://bdosaarthisadev1.blob.core.windows.net",
+    )
+    credential = _build_credential()
+    return BlobServiceClient(account_url=account_url, credential=credential)
+
+
+def get_container(client: BlobServiceClient, container_name: str | None = None):
+    """Return a ContainerClient; defaults to AZURE_STORAGE_CONTAINER_NAME env var."""
+    container_name = container_name or os.getenv("AZURE_STORAGE_CONTAINER_NAME", "saarthi-datafiles")
+    if not container_name:
+        raise ValueError("AZURE_STORAGE_CONTAINER_NAME not set")
+    return client.get_container_client(container_name)
 
 
 # ── Quick self-test when run directly ─────────────────────────────────────
 if __name__ == "__main__":
-    creds = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "(not set)")
-    bucket_name = os.getenv("GCS_BUCKET_NAME", "(not set)")
-    print(f"Credentials : {creds}")
-    print(f"Bucket      : {bucket_name}")
-    print(f"Proxy       : {os.getenv('HTTPS_PROXY', 'none')}")
+    account_url = os.getenv(
+        "AZURE_STORAGE_ACCOUNT_URL",
+        "https://bdosaarthisadev1.blob.core.windows.net (default)",
+    )
+    container_name = os.getenv("AZURE_STORAGE_CONTAINER_NAME", "saarthi-datafiles (default)")
 
-    if not os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
-        print("\nERROR: No GCS key found.")
-        print("Place rbprj-*.json in the repo root, or set GOOGLE_APPLICATION_CREDENTIALS.")
+    print("=" * 60)
+    print("Azure Blob Storage connectivity check")
+    print("=" * 60)
+    print(f"  Account URL    : {account_url}")
+    print(f"  Container      : {container_name}")
+    print(f"  HTTPS_PROXY    : {os.getenv('HTTPS_PROXY', '(none)')}")
+    print()
+
+    try:
+        client = get_blob_service_client()
+        container = get_container(client)
+
+        print(f"Listing blobs in '{container.container_name}' ...")
+        blobs = []
+        for i, b in enumerate(container.list_blobs()):
+            if i >= 20:
+                break
+            blobs.append(b)
+        for b in blobs:
+            print(f"  {b.name}  ({b.size:,} bytes)")
+        print(f"\nTotal: {len(blobs)} blob(s) shown")
+    except Exception as exc:
+        print(f"\nFAILED: {exc}")
         sys.exit(1)
-
-    client = get_gcs_client()
-    bucket = get_bucket(client)
-
-    print(f"\nListing blobs in '{bucket.name}' …")
-    blobs = list(bucket.list_blobs(max_results=20))
-    for b in blobs:
-        print(f"  {b.name}  ({b.size} bytes)")
-    print(f"Total: {len(blobs)} files shown")

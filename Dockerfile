@@ -27,7 +27,8 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     "httpx>=0.27.0" \
     "pydantic>=2.7.0" \
     "uvicorn[standard]>=0.30.0" \
-    "google-cloud-storage>=3.0.0" \
+    "azure-storage-blob>=12.20.0" \
+    "azure-identity>=1.17.0" \
     "python-dotenv>=1.0.1" \
     "matplotlib>=3.9.0" \
     "langgraph>=0.2.0" \
@@ -101,9 +102,6 @@ COPY --chown=appuser:appuser gcp_test.py .
 COPY --chown=appuser:appuser reportlab_pdf_generator.py .
 COPY --chown=appuser:appuser python_pdf_prompts.py .
 COPY --chown=appuser:appuser python_pdf_retry_graph.py .
-
-# Copy GCS service-account key into the image (auto-detected by gcs_storage.py)
-COPY --chown=appuser:appuser rbprj-100302-a0eb280a6648.json .
 
 # Switch to non-root user
 USER appuser

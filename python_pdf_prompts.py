@@ -153,6 +153,41 @@ def _completeness_rules(num_pages: int) -> str:
 
 
 # ============================================================================
+# PRESENTATION-SPECIFIC RULES (slides have limited vertical space)
+# ============================================================================
+
+def _presentation_content_rules(num_sections: int) -> str:
+    """Content density rules tailored for slides (overflow auto-creates continuation slides)."""
+    chart_count = max(3, num_sections // 3)
+    return f"""SLIDE CONTENT RULES (IMPORTANT):
+- Generate EXACTLY {num_sections} sections (each section = one slide)
+- Each slide MUST have 3-5 content blocks — enough to fill the slide with useful information
+- Paragraphs: 2-3 sentences each (30-60 words). Keep text concise but informative
+- Bullet lists: 4-6 items, each item up to 15 words
+- Tables: 3-5 data rows and 3-5 columns with meaningful data
+- Charts: include {chart_count}-{chart_count + 2} charts across all slides with realistic data
+- Key insights: 1-2 sentences highlighting critical findings
+- Headings: concise but descriptive sub-headings to structure slide content
+- Mix content types in every section: combine paragraphs, bullet lists, tables, and charts
+- Use bullet_list and chart types for visual impact alongside paragraphs
+- Every slide MUST have substantive, data-driven content — no thin or filler slides"""
+
+
+def _presentation_completeness_rules(num_sections: int) -> str:
+    """Completeness rules tailored for presentations."""
+    approx_blocks = num_sections * 4
+    return f"""COMPLETENESS (CRITICAL):
+- You MUST generate EXACTLY {num_sections} sections with ~{approx_blocks} total content blocks
+- Each slide ≈ 3-5 content blocks (a mix of paragraphs, bullets, tables, charts, key insights)
+- The JSON MUST be valid — all braces and brackets properly closed
+- Do NOT truncate — if running low on space, reduce detail but COMPLETE the JSON
+- The last character of your output must be the closing brace of the root object
+- A shorter COMPLETE JSON is always better than a longer INCOMPLETE one
+- NEVER generate fewer than {max(4, num_sections - 1)} sections
+- NEVER generate more than {num_sections + 2} sections"""
+
+
+# ============================================================================
 # GENERIC MODE PROMPTS
 # ============================================================================
 
@@ -203,26 +238,35 @@ IMPORTANT:
 def python_generic_presentation_prompt(
     prompt_text: str, pages: int
 ) -> str:
-    """Generic presentation prompt — asks Claude to output structured JSON."""
+    """Generic presentation prompt — asks Claude to output structured JSON.
+
+    ``pages`` = total slide count the user requested.
+    Overhead slides (title, TOC, references, thank-you) ≈ 4, so we ask
+    for ``pages - 2`` content sections to land at ``pages`` to ``pages + 2``
+    total slides.
+    """
+    content_sections = max(5, pages - 2)
     return f'''"{prompt_text}"
 
 GENERATE A STRUCTURED JSON DOCUMENT for a professional market research presentation.
 
-FORMAT: Each section = one slide
-LENGTH: EXACTLY {pages} slides of content (NOT counting title slide and TOC)
-Generate exactly {pages} sections in the JSON.
+FORMAT: Each section = one slide of content.
+TOTAL SLIDES REQUESTED: {pages} (the renderer adds Title, Table of Contents, References, and Thank-You slides automatically — you do NOT generate those).
+YOU MUST generate exactly {content_sections} content sections in the JSON so the final deck has {pages}-{pages + 2} total slides.
 
 SLIDE STRUCTURE (as JSON sections):
 - Each section.title becomes the slide heading
-- Keep content per slide focused (3-5 content blocks per slide)
-- Use bullet_list and chart types for maximum visual impact
-- Include {max(3, pages // 3)} to {max(5, pages // 2)} charts across the presentation
-- Every slide must have at least one substantial content block
+- Each slide should have 3-5 content blocks for adequate visual density
+- Use a mix of bullet_list, chart, table, paragraph, and key_insight blocks
+- Include {max(3, content_sections // 3)} to {max(5, content_sections // 2)} charts across the presentation
+- Every slide must have substantive, data-driven content — no thin or empty slides
+- Paragraphs: 2-3 sentences (30-60 words) — concise but informative
+- Bullet items: up to 15 words each, 4-6 items per list
 
 SECTION ORDERING:
-- First slide: Executive Summary or Overview
-- Slides 2-{pages - 1}: Main analysis content with data, charts, tables
-- Last slide (slide {pages}): MUST be "Conclusion and Outlook"
+- First section: "Executive Summary" or "Overview"
+- Sections 2-{content_sections - 1}: Main analysis content with data, charts, tables
+- Last section (section {content_sections}): MUST be "Conclusion and Outlook"
 
 BRANDING (set in metadata):
 - logo_file: "bgsw_logo.png"
@@ -232,15 +276,15 @@ BRANDING (set in metadata):
 
 {_CHART_TYPES_DOC}
 
-{_content_rules(pages)}
+{_presentation_content_rules(content_sections)}
 
-{_completeness_rules(pages)}
+{_presentation_completeness_rules(content_sections)}
 
 OUTPUT FORMAT:
 Return ONLY valid JSON matching this schema — no markdown fences, no explanations:
 {_JSON_SCHEMA}
 
-IMPORTANT: Generate EXACTLY {pages} sections. The last must be "Conclusion".'''
+IMPORTANT: Generate EXACTLY {content_sections} sections. The last must be "Conclusion".'''
 
 
 # ============================================================================
@@ -304,7 +348,11 @@ IMPORTANT:
 def python_company_presentation_prompt(
     prompt_text: str, company_name: str, pages: int
 ) -> str:
-    """Company-specific presentation prompt — asks Claude to output structured JSON."""
+    """Company-specific presentation prompt — asks Claude to output structured JSON.
+
+    ``pages`` = total slide count the user requested.  Overhead ≈ 4 slides.
+    """
+    content_sections = max(5, pages - 2)
     logo = f"{company_name.replace(' ', '_').lower()}_logo.png"
     font = f"{company_name.replace(' ', '_').lower()}_font.ttf"
 
@@ -313,14 +361,14 @@ def python_company_presentation_prompt(
 GENERATE A STRUCTURED JSON DOCUMENT for a {company_name} market research presentation.
 
 COMPANY: {company_name}
-FORMAT: Each section = one slide
-LENGTH: EXACTLY {pages} slides of content (NOT counting title slide and TOC)
-Generate exactly {pages} sections in the JSON.
+FORMAT: Each section = one slide of content.
+TOTAL SLIDES REQUESTED: {pages} (the renderer adds Title, Table of Contents, References, and Thank-You slides automatically — you do NOT generate those).
+YOU MUST generate exactly {content_sections} content sections in the JSON so the final deck has {pages}-{pages + 2} total slides.
 
 SECTION ORDERING:
-- Slide 1: "{company_name} Overview" or "Executive Summary"
-- Slides 2-{pages - 1}: Main analysis (revenue, market share, competitive analysis, regional data, growth metrics)
-- Slide {pages}: MUST be "Conclusion and Outlook"
+- Section 1: "{company_name} Overview" or "Executive Summary"
+- Sections 2-{content_sections - 1}: Main analysis (revenue, market share, competitive analysis, regional data, growth metrics)
+- Section {content_sections}: MUST be "Conclusion and Outlook"
 
 BRANDING (set in metadata):
 - title: Include "{company_name}" in the title
@@ -331,21 +379,23 @@ BRANDING (set in metadata):
 
 CONTENT FOCUS:
 - All slides MUST focus on {company_name}
-- Keep content per slide concise but impactful (3-5 content blocks per slide)
-- Include {max(3, pages // 3)} to {max(5, pages // 2)} charts with {company_name} data
-- Use realistic financial data, not placeholder numbers
+- Each slide should have 3-5 content blocks for adequate visual density
+- Paragraphs: 2-3 sentences (30-60 words) — concise but informative
+- Bullet items: up to 15 words each, 4-6 items per list
+- Include {max(3, content_sections // 3)} to {max(5, content_sections // 2)} charts with {company_name} data
+- Use realistic financial data: revenue ($B), market share (%), growth rates, regional breakdowns
 
 {_CHART_TYPES_DOC}
 
-{_content_rules(pages)}
+{_presentation_content_rules(content_sections)}
 
-{_completeness_rules(pages)}
+{_presentation_completeness_rules(content_sections)}
 
 OUTPUT FORMAT:
 Return ONLY valid JSON matching this schema — no markdown fences, no explanations:
 {_JSON_SCHEMA}
 
-IMPORTANT: Generate EXACTLY {pages} sections. The last must be "Conclusion".'''
+IMPORTANT: Generate EXACTLY {content_sections} sections. The last must be "Conclusion".'''
 
 
 # ============================================================================

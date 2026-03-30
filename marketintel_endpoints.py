@@ -45,12 +45,10 @@ def pages_to_max_tokens(num_pages: int) -> int:
     if num_pages <= _TOKEN_ANCHORS[0][0]:
         return _TOKEN_ANCHORS[0][1]
     if num_pages >= _TOKEN_ANCHORS[-1][0]:
-        # Extrapolate linearly beyond 30 pages
         p1, t1 = _TOKEN_ANCHORS[-2]
         p2, t2 = _TOKEN_ANCHORS[-1]
         slope = (t2 - t1) / (p2 - p1)
         return int(t2 + slope * (num_pages - p2))
-    # Interpolate between the two surrounding anchors
     for i in range(len(_TOKEN_ANCHORS) - 1):
         p1, t1 = _TOKEN_ANCHORS[i]
         p2, t2 = _TOKEN_ANCHORS[i + 1]
@@ -58,6 +56,31 @@ def pages_to_max_tokens(num_pages: int) -> int:
             ratio = (num_pages - p1) / (p2 - p1)
             return int(t1 + ratio * (t2 - t1))
     return 16000  # fallback
+
+
+_PRES_TOKEN_ANCHORS = [(5, 6000), (10, 10000), (15, 14000), (20, 18000), (30, 24000)]
+
+
+def slides_to_max_tokens(num_slides: int) -> int:
+    """Map slide count to max_tokens for presentation JSON generation.
+
+    Presentations use fewer tokens per slide than reports per page,
+    but still need enough budget for charts, tables, and bullet lists.
+    """
+    if num_slides <= _PRES_TOKEN_ANCHORS[0][0]:
+        return _PRES_TOKEN_ANCHORS[0][1]
+    if num_slides >= _PRES_TOKEN_ANCHORS[-1][0]:
+        p1, t1 = _PRES_TOKEN_ANCHORS[-2]
+        p2, t2 = _PRES_TOKEN_ANCHORS[-1]
+        slope = (t2 - t1) / (p2 - p1)
+        return int(t2 + slope * (num_slides - p2))
+    for i in range(len(_PRES_TOKEN_ANCHORS) - 1):
+        p1, t1 = _PRES_TOKEN_ANCHORS[i]
+        p2, t2 = _PRES_TOKEN_ANCHORS[i + 1]
+        if p1 <= num_slides <= p2:
+            ratio = (num_slides - p1) / (p2 - p1)
+            return int(t1 + ratio * (t2 - t1))
+    return 14000
 
 
 def _ensure_latex_complete(latex: str) -> str:
@@ -856,36 +879,58 @@ async def python_code_generate_generic(request: GenericCodeGenerateRequest):
         )
         page_type = "pages"
 
-    # Compute max_tokens
-    if request.output_type == "report":
-        effective_max_tokens = pages_to_max_tokens(request.num_pages)
-    else:
-        effective_max_tokens = 8000
-
-    # System prompt for JSON generation — block targets scaled to page count
+    # Compute max_tokens — scale with page count for both formats
     np = request.num_pages
-    if np <= 10:
-        blocks_hint = f"~{np * 5}-{np * 6}"
-        sections_hint = f"{max(4, np - 3)}-{min(6, np)}"
-        blocks_per_section = "5-7"
-    elif np <= 20:
-        blocks_hint = f"~{np * 6}-{np * 7}"
-        sections_hint = f"{max(5, np - 4)}-{min(8, np - 2)}"
-        blocks_per_section = "6-9"
+    if request.output_type == "report":
+        effective_max_tokens = pages_to_max_tokens(np)
     else:
-        blocks_hint = f"~{np * 7}-{np * 9}"
-        sections_hint = f"{max(6, np - 5)}-{min(12, np - 2)}"
-        blocks_per_section = "8-12"
+        effective_max_tokens = slides_to_max_tokens(np)
 
-    system_prompt = f"""You are an expert content architect generating structured JSON for professional PDF reports.
+    if request.output_type == "presentation":
+        content_sections = max(5, np - 2)
+        system_prompt = f"""You are an expert content architect generating structured JSON for professional presentations.
+
+SLIDE COUNT ENFORCEMENT (NON-NEGOTIABLE):
+- The user requested {np} total slides.
+- The renderer adds Title, Table of Contents, References, and Thank-You slides automatically.
+- YOU must generate EXACTLY {content_sections} content sections in the JSON.
+- Each section = one content slide with 3-5 content blocks.
+- Total content blocks: ~{content_sections * 4} across all sections.
+- DISTRIBUTE content EVENLY — every slide must have similar density (3-5 blocks each).
+- Do NOT front-load content into the first few slides and leave later slides sparse.
+- Paragraphs: 2-3 concise sentences (30-60 words). Not report-style dense prose.
+- Balance content types: mix paragraphs, bullet_lists, tables, charts, key_insights across slides.
+
+STRICT REQUIREMENTS:
+- Output ONLY valid JSON — parseable by json.loads()
+- NO markdown code fences, NO explanations before or after the JSON
+- All chart data must have matching labels and realistic numeric values
+- Every table must have headers and 3-5 data rows with meaningful data
+- The LAST section MUST be "Conclusion" or "Conclusion and Outlook"
+- Ensure the JSON is COMPLETE — all braces and brackets properly closed
+- The LAST character must be the closing brace of the root JSON object"""
+    else:
+        if np <= 10:
+            blocks_hint = f"~{np * 5}-{np * 6}"
+            sections_hint = f"{max(4, np - 3)}-{min(6, np)}"
+            blocks_per_section = "5-7"
+        elif np <= 20:
+            blocks_hint = f"~{np * 6}-{np * 7}"
+            sections_hint = f"{max(5, np - 4)}-{min(8, np - 2)}"
+            blocks_per_section = "6-9"
+        else:
+            blocks_hint = f"~{np * 7}-{np * 9}"
+            sections_hint = f"{max(6, np - 5)}-{min(12, np - 2)}"
+            blocks_per_section = "8-12"
+
+        system_prompt = f"""You are an expert content architect generating structured JSON for professional PDF reports.
 
 PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
-- Target: EXACTLY {request.num_pages} {page_type}
+- Target: EXACTLY {np} pages
 - Each page holds ~5-7 content blocks. Generate {blocks_hint} total blocks.
-- For reports: {blocks_per_section} content blocks per section, {sections_hint} sections
-- For presentations: 3-5 content blocks per slide, exactly {request.num_pages} sections
+- {blocks_per_section} content blocks per section, {sections_hint} sections
 - Every paragraph must be 3-5 full sentences (50-80 words). No short paragraphs.
-- Balance content distribution evenly across all sections
+- Balance content distribution across all pages
 - NEVER exceed {int(np * 7)} total content blocks — excess will be trimmed
 
 STRICT REQUIREMENTS:
@@ -982,31 +1027,57 @@ async def python_code_generate_company(request: CompanyCodeGenerateRequest):
         )
         page_type = "pages"
 
-    # Compute max_tokens
+    # Compute max_tokens — scale with page count for both formats
     if request.output_type == "report":
         effective_max_tokens = pages_to_max_tokens(request.num_pages)
     else:
-        effective_max_tokens = 8000
+        effective_max_tokens = slides_to_max_tokens(request.num_pages)
 
-    # System prompt for JSON generation
-    total_blocks = request.num_pages * 9
-    system_prompt = f"""You are an expert content architect generating structured JSON for professional {request.company_name} PDF reports.
+    np = request.num_pages
+    company = request.company_name
+
+    if request.output_type == "presentation":
+        content_sections = max(5, np - 2)
+        system_prompt = f"""You are an expert content architect generating structured JSON for professional {company} presentations.
+
+SLIDE COUNT ENFORCEMENT (NON-NEGOTIABLE):
+- The user requested {np} total slides.
+- The renderer adds Title, Table of Contents, References, and Thank-You slides automatically.
+- YOU must generate EXACTLY {content_sections} content sections in the JSON.
+- Each section = one content slide with 3-5 content blocks.
+- Total content blocks: ~{content_sections * 4} across all sections.
+- DISTRIBUTE content EVENLY — every slide must have similar density (3-5 blocks each).
+- Do NOT front-load content into the first few slides and leave later slides sparse.
+- Paragraphs: 2-3 concise sentences (30-60 words). Not report-style dense prose.
+- All content MUST reference {company} explicitly.
+
+STRICT REQUIREMENTS:
+- Output ONLY valid JSON — parseable by json.loads()
+- NO markdown code fences, NO explanations before or after the JSON
+- All chart data must have matching labels and realistic {company} numeric values
+- Every table must have headers and 3-5 data rows with meaningful data
+- Include 4-6 charts with realistic {company} data spread across sections
+- The LAST section MUST be "Conclusion" or "Conclusion and Outlook"
+- Ensure the JSON is COMPLETE — all braces and brackets properly closed
+- The LAST character must be the closing brace of the root JSON object"""
+    else:
+        total_blocks = np * 9
+        system_prompt = f"""You are an expert content architect generating structured JSON for professional {company} PDF reports.
 
 PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
-- You MUST generate enough content for EXACTLY {request.num_pages} {page_type}
+- You MUST generate enough content for EXACTLY {np} pages
 - Each page holds ~8-10 content blocks. Generate ~{total_blocks} total blocks.
-- For reports: 8-12 content blocks per section, {max(5, request.num_pages - 2)}-{min(8, request.num_pages)} sections
-- For presentations: 3-5 content blocks per slide, exactly {request.num_pages} sections
+- 8-12 content blocks per section, {max(5, np - 2)}-{min(8, np)} sections
 - Every paragraph must be 3-5 full sentences (50-100 words). No short paragraphs.
-- All content MUST reference {request.company_name} explicitly
+- All content MUST reference {company} explicitly
 
 STRICT REQUIREMENTS:
 - Output ONLY valid JSON — parseable by json.loads()
 - NO markdown code fences, NO explanations before or after the JSON
 - Include diverse content types: paragraphs, tables, charts, bullet_lists, key_insights, quotes
-- All chart data must have matching labels and realistic {request.company_name} numeric values
+- All chart data must have matching labels and realistic {company} numeric values
 - Every table must have headers and at least 4 data rows with meaningful data
-- Include 4-6 charts with realistic {request.company_name} data spread across sections
+- Include 4-6 charts with realistic {company} data spread across sections
 - The LAST section MUST be "Conclusion" or "Conclusion and Outlook"
 - Ensure the JSON is COMPLETE — all braces and brackets properly closed
 - The LAST character must be the closing brace of the root JSON object"""
