@@ -1,8 +1,7 @@
 """
 Shared Azure Blob Storage helpers for downloading assets (logos, fonts).
 
-Both lualatex_compiler.py and reportlab_pdf_generator.py import from here
-instead of having their own download logic.
+reportlab_pdf_generator.py imports from here for downloading assets.
 
 Container layout (AZURE_STORAGE_CONTAINER_NAME = "saarthi-datafiles"):
     BoardLogos/   <- logos, images (PNG)
@@ -148,7 +147,7 @@ def download_from_gcs(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# Multi-file download (used by lualatex_compiler)
+# Multi-file download
 # ══════════════════════════════════════════════════════════════════════════
 
 def download_multiple_from_gcs(

@@ -91,12 +91,9 @@ USER root
 
 # Copy application code
 COPY --chown=appuser:appuser main.py .
-COPY --chown=appuser:appuser lualatex_compiler.py .
 COPY --chown=appuser:appuser marketintel_endpoints.py .
-COPY --chown=appuser:appuser prompts.py .
 COPY --chown=appuser:appuser company_data_constants.py .
 COPY --chown=appuser:appuser modana_apis.py .
-COPY --chown=appuser:appuser latex_retry_graph.py .
 COPY --chown=appuser:appuser gcs_storage.py .
 COPY --chown=appuser:appuser gcp_test.py .
 COPY --chown=appuser:appuser reportlab_pdf_generator.py .

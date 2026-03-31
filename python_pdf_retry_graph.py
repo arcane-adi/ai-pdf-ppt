@@ -1,10 +1,5 @@
 """
-LangGraph retry pipeline for Python (ReportLab) PDF generation.
-
-Same architecture as latex_retry_graph.py but:
-  - Claude generates structured JSON instead of LaTeX
-  - PDF is rendered with ReportLab instead of lualatex
-  - Charts are generated with Plotly instead of matplotlib/tikz
+LangGraph retry pipeline for PDF generation using ReportLab + Plotly.
 
 Three parallel generation tasks run inside a single fan-out node:
   1. JSON document content  — structured report/presentation content

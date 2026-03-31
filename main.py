@@ -20,8 +20,8 @@ async def lifespan(app: FastAPI):
     log.warning("Shutdown signal received — allowing in-flight requests to drain")
 
 app = FastAPI(
-    title="LaTeX Chart PDF Generator (lualatex)",
-    description="Convert LaTeX code to PDF with dynamic chart generation using lualatex/MikTeX with custom fonts",
+    title="Market Intelligence PDF Generator",
+    description="Generate professional PDF reports and PPTX presentations with dynamic chart generation",
     version="2.0.0",
     lifespan=lifespan,
 )
@@ -45,22 +45,17 @@ app.include_router(marketintel_endpoints.router)
 @app.get("/")
 async def root():
     return {
-        "message": "LaTeX Chart PDF Generator API (lualatex/MikTeX)",
+        "message": "Market Intelligence PDF Generator API",
         "version": "2.0.0",
-        "compiler": "lualatex",
-        "compatibility": "MikTeX, TeX Live",
-        "features": "Custom fonts (TTF/OTF), Unicode support"
+        "engine": "reportlab",
+        "features": "Custom fonts (TTF/OTF), Plotly charts, PPTX presentations"
     }
 
 
 
 @app.get("/health")
 async def health_check():
-    # Check if server is up 
-    return {
-        "status": "healthy" ,
-        "compiler": "lualatex"
-    }
+    return {"status": "healthy", "engine": "reportlab"}
 
 if __name__ == "__main__":
 	import uvicorn

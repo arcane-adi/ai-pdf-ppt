@@ -2,12 +2,11 @@
 PDF generation using ReportLab and Plotly.
 
 Generates professional reports and presentations from structured JSON content.
-Downloads fonts and logos from Azure Blob Storage (same as LaTeX flow).
+Downloads fonts and logos from Azure Blob Storage.
 Charts are generated using Plotly and embedded as images.
 
-Quality-critical: this module must produce output visually comparable to
-the LuaLaTeX pipeline — proper font handling, section numbering, table
-formatting, professional title pages, and correct section ordering.
+Quality-critical: proper font handling, section numbering, table formatting,
+professional title pages, and correct section ordering.
 """
 
 import os
@@ -712,7 +711,7 @@ class SectionSeparator(Flowable):
 
 
 class QuoteBar(Flowable):
-    """A quote block with a colored left bar, like LaTeX quote environments."""
+    """A quote block with a colored left bar."""
     def __init__(self, text: str, width: float, font_name: str, font_size: float = 10):
         super().__init__()
         self.text = text

@@ -1,7 +1,7 @@
 """
 Prompt template builders for Python (ReportLab) PDF generation.
 
-These prompts ask Claude to generate structured JSON content instead of LaTeX.
+These prompts ask Claude to generate structured JSON content.
 The JSON is then rendered into PDF by reportlab_pdf_generator.py.
 
 Design principles:

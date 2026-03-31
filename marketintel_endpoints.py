@@ -4,8 +4,6 @@ import base64
 import json
 import logging
 import os
-import shutil
-import tempfile
 import uuid
 import time
 from typing import Any, Dict, List, Literal, Optional
@@ -17,8 +15,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field ,conint
 
 from company_data_constants import get_company_data
-import lualatex_compiler
-
 log = logging.getLogger("market-intelligence-backend")
 
 router = APIRouter()
@@ -32,7 +28,6 @@ load_dotenv()
 # ============================================================================
 
 # Interpolates max_tokens based on num_pages using known anchor points.
-# JSON format is more verbose than LaTeX (~600-800 tokens/page).
 # Anchor points tuned so Claude never truncates mid-JSON.
 _TOKEN_ANCHORS = [(10, 12000), (20, 20000), (30, 28000)]
 
@@ -81,173 +76,6 @@ def slides_to_max_tokens(num_slides: int) -> int:
             ratio = (num_slides - p1) / (p2 - p1)
             return int(t1 + ratio * (t2 - t1))
     return 14000
-
-
-def _ensure_latex_complete(latex: str) -> str:
-    """Backward-compatible alias — delegates to the full sanitizer."""
-    return _sanitize_latex(latex)
-
-
-def _sanitize_latex(latex: str) -> str:
-    """
-    Comprehensive pre-compilation sanitizer for Claude-generated LaTeX.
-
-    Fixes every known failure pattern so that the code passed to
-    ``lualatex_compiler.process_latex`` / ``compile_latex_to_pdf`` is
-    always compilable.
-
-    Fixes applied (in order):
-      1. Strip markdown code fences (```latex … ```)
-      2. Remove packages that crash lualatex (inputenc, fontenc, lmodern, babel)
-      3. Convert \\href{url}{text} → \\url{url}  (\\href crashes without hyperref loaded properly)
-      4. Remove \\title{}, \\author{}, \\date{}, \\maketitle (cause blank first page)
-      5. Strip .png / .jpg / .pdf extensions from \\includegraphics (lualatex base-name convention)
-      6. Inject \\setlength{\\headheight}{40pt} if fancyhdr is used but headheight is missing
-      7. Fix commas inside 4-digit years  (2,024 → 2024)
-      8. Balance unclosed braces
-      9. Close unclosed environments  (LIFO stack — always runs, not just on truncated docs)
-     10. Guarantee \\end{document} is the last meaningful line
-
-    NOTE: Steps 8–10 now run unconditionally, even when \\end{document} is already present.
-    ``merge_node`` can inject \\end{document} onto a body that still has open environments
-    (e.g. a \\begin{itemize} that was cut off mid-token), causing lualatex to crash with
-    "You can't use \\end in internal vertical mode".  Stripping and rebuilding the closing
-    section every time is the only safe approach.
-    """
-    import re
-
-    text = latex.strip()
-
-    # ── 1. Strip markdown code fences ──────────────────────────────────────
-    #    Claude sometimes wraps output in ```latex … ``` or ```tex … ```
-    text = re.sub(r"^```[a-zA-Z]*\s*\n", "", text)     # opening fence
-    text = re.sub(r"\n?```\s*$", "", text)              # closing fence
-    text = text.strip()
-
-    # ── 2. Remove forbidden packages ───────────────────────────────────────
-    forbidden_pkgs = [
-        r"\\usepackage(?:\[[^\]]*\])?\{inputenc\}",
-        r"\\usepackage(?:\[[^\]]*\])?\{fontenc\}",
-        r"\\usepackage(?:\[[^\]]*\])?\{lmodern\}",
-        r"\\usepackage(?:\[[^\]]*\])?\{babel\}",
-    ]
-    for pat in forbidden_pkgs:
-        text = re.sub(pat, r"% (removed — incompatible with lualatex)", text)
-
-    # ── 3. Convert \href → \url ────────────────────────────────────────────
-    #    \href{URL}{display text}  →  \url{URL}
-    text = re.sub(
-        r"\\href\{([^}]*)\}\{[^}]*\}",
-        r"\\url{\1}",
-        text,
-    )
-    # Also fix bare broken \href{url  (no closing brace / no display arg)
-    text = re.sub(r"\\href\{([^}]*?)(?:\}?)$", r"\\url{\1}", text, flags=re.MULTILINE)
-
-    # ── 4. Remove \title / \author / \date / \maketitle ────────────────────
-    #    These cause a blank first page when combined with titlepage env.
-    text = re.sub(r"\\title\{[^}]*\}\s*\n?", "", text)
-    text = re.sub(r"\\author\{[^}]*\}\s*\n?", "", text)
-    text = re.sub(r"\\date\{[^}]*\}\s*\n?", "", text)
-    text = re.sub(r"\\maketitle\s*\n?", "", text)
-
-    # ── 5. Strip image extensions (.png, .jpg, .pdf) ──────────────────────
-    text = re.sub(
-        r"(\\includegraphics(?:\[[^\]]*\])?\{[^}]+)\.(png|jpg|jpeg|pdf)\}",
-        r"\1}",
-        text,
-    )
-
-    # ── 6. Inject headheight if fancyhdr loaded but not set ────────────────
-    if r"\usepackage{fancyhdr}" in text or r"\usepackage[" in text and "fancyhdr" in text:
-        if r"\setlength{\headheight}" not in text:
-            # Insert right after \usepackage{geometry...} or after \usepackage{fancyhdr}
-            anchor = re.search(r"(\\usepackage(?:\[[^\]]*\])?\{geometry\}[^\n]*\n)", text)
-            if anchor:
-                text = text[:anchor.end()] + "\\setlength{\\headheight}{40pt}\n" + text[anchor.end():]
-            else:
-                anchor2 = re.search(r"(\\usepackage(?:\[[^\]]*\])?\{fancyhdr\}[^\n]*\n)", text)
-                if anchor2:
-                    text = text[:anchor2.end()] + "\\setlength{\\headheight}{40pt}\n" + text[anchor2.end():]
-
-    # ── 7. Fix comma-separated years (2,024 → 2024, etc.) ─────────────────
-    text = re.sub(r"\b(\d),(\d{3})\b", r"\1\2", text)
-
-    # ── 8 & 9 & 10. Completeness — braces, environments, \end{document} ──
-    #
-    # ALWAYS strip any existing \end{document}, fix open environments/braces,
-    # then re-attach \end{document} as the last line.
-    #
-    # Why: merge_node injects \end{document} onto a body that was truncated
-    # mid-environment (e.g. inside \begin{itemize}).  The old guard
-    #   "if \end{document} in text: return"
-    # caused the sanitizer to skip all structure checks, which left orphan
-    # \begin{...} tags and caused lualatex to abort with:
-    #   "! You can't use \end' in internal vertical mode"
-
-    # Locate the last \end{document} and work on the body before it
-    end_doc_matches = list(re.finditer(r"\\end\{document\}", text))
-    if not end_doc_matches:
-        log.warning("⚠️  LaTeX output truncated — missing \\end{document}. Auto-closing.")
-        # Trim back to last complete line (avoid mid-command splice)
-        last_nl = text.rfind("\n")
-        if last_nl > len(text) * 0.8:
-            text = text[:last_nl]
-    else:
-        # Strip from the last \end{document} onward so we can rebuild cleanly
-        text = text[:end_doc_matches[-1].start()].rstrip()
-
-    # Balance unclosed braces (character scan for accuracy)
-    open_braces = 0
-    for ch in text:
-        if ch == '{':
-            open_braces += 1
-        elif ch == '}':
-            open_braces -= 1
-    brace_fix = ""
-    if open_braces > 0:
-        brace_fix = "}" * open_braces
-        log.warning("⚠️  Fixing %d unclosed brace(s) in LaTeX.", open_braces)
-
-    # Close unclosed environments using a proper LIFO stack.
-    # Only scan inside \begin{document}…\end{document} to avoid false positives
-    # from preamble definitions like \newenvironment{itemize}{...}{...}.
-    doc_body_start = text.find("\\begin{document}")
-    scan_region = text[doc_body_start:] if doc_body_start != -1 else text
-    env_stack: list[str] = []
-    for m in re.finditer(r"\\(begin|end)\{([^}]+)\}", scan_region):
-        tag = m.group(1)
-        env = m.group(2).strip()
-        if env == "document":
-            if tag == "begin":
-                env_stack.clear()   # reset on entering document body
-            continue
-        if tag == "begin":
-            env_stack.append(env)
-        elif tag == "end":
-            if env_stack and env_stack[-1] == env:
-                # Normal LIFO close
-                env_stack.pop()
-            elif env in env_stack:
-                # Out-of-order close — unwind stack up to the matching \begin
-                while env_stack and env_stack[-1] != env:
-                    env_stack.pop()
-                if env_stack:
-                    env_stack.pop()
-            # else: spurious \end{} with no matching \begin — ignore
-
-    if env_stack:
-        log.warning(
-            "⚠️  Auto-closing %d open environment(s): %s",
-            len(env_stack), ", ".join(reversed(env_stack)),
-        )
-
-    closing = "\n" + brace_fix
-    for env in reversed(env_stack):
-        closing += f"\n\\end{{{env}}}"
-    closing += "\n\\end{document}\n"
-
-    return text + closing
 
 
 # ============================================================================
@@ -723,135 +551,14 @@ async def prompt_build_with_data(request: PromptBuildWithDataRequest):
 
 
 
-@router.post("/codegen-generic")
-async def code_generate_generic(request: GenericCodeGenerateRequest):
-    """
-    Generate LaTeX code and compile to PDF using GENERIC report/presentation templates.
-    Uses the expanded prompt from /buildprompt endpoint.
-    Parameters:
-    - prompt: The expanded prompt generated by /buildprompt
-    - output_type: "report" or "presentation"
-    - num_pages: Optional number of pages/slides
-    - region:  geographic region
-    - time_period: time period
-    """
-    from prompts import generic_presentation_prompt, generic_report_prompt
-    
-    log.info(f"Generating {request.output_type} with {request.num_pages} pages")
-    
-    # Select the appropriate prompt template based on output type
-    if request.output_type == "presentation":
-        template_prompt = generic_presentation_prompt(request.prompt, request.num_pages)
-        page_type = "slides"
-    else:
-        template_prompt = generic_report_prompt(request.prompt, request.num_pages,request.region, request.time_period)
-        page_type = "pages"
-    
-    # Compute max_tokens: for reports, derive from page count; for presentations, use request value
-    if request.output_type == "report":
-        effective_max_tokens = pages_to_max_tokens(request.num_pages)
-    else:
-        effective_max_tokens = 8000
-    
-    # Token budget per page to enforce strict page count
-    tokens_per_page = effective_max_tokens // request.num_pages if request.num_pages else 800
-    
-    # Create strict system prompt with page count enforcement
-    system_prompt = f"""You are an expert LuaLaTeX developer. Generate complete, error-free LuaLaTeX code.
-
-PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
-- You MUST generate EXACTLY {request.num_pages} {page_type} of CONTENT (excluding title page and ToC)
-- Budget: ~{tokens_per_page} tokens per {page_type[:-1]}. Do NOT exceed this.
-- Count your pages as you write. After page {request.num_pages}, STOP and close the document.
-- When you reach page {max(1, request.num_pages - 1)}, begin your final section/conclusion.
-
-STRICT REQUIREMENTS:
-- Generate COMPLETE LaTeX document that compiles without errors
-- MUST end with \\end{{document}} — NO truncated output
-- Add \\setlength{{\\headheight}}{{40pt}} after geometry package to prevent fancyhdr warnings
-- Balance content distribution across all {page_type}
-- Quality over quantity — concise, professional content that fits the page limit
-
-TITLE PAGE (CRITICAL — NO blank first page):
-- Do NOT use \\title{{}}, \\author{{}}, \\date{{}}, or \\maketitle — they create blank pages
-- Immediately after \\begin{{document}}, write \\begin{{titlepage}} with visible content
-- The very first PDF page must show the title, logo, and author info — NEVER a blank page"""
-    
-    # Run LaTeX generation pipeline with LangGraph retry logic
-    from latex_retry_graph import latex_pipeline
-
-    log.info(f"Starting LaTeX retry pipeline for {request.num_pages} {page_type} (max_tokens={effective_max_tokens})")
-
-    initial_state = {
-        "original_prompt": template_prompt,
-        "system_prompt": system_prompt,
-        "max_tokens": effective_max_tokens,
-        "temperature": 0.3,
-        "output_type": request.output_type,
-        "latex_code": "",
-        "bib_content": "",
-        "strategy_text": "",
-        "sanitized_latex": "",
-        "pdf_bytes": b"",
-        "charts_generated": 0,
-        "attempt": 1,
-        "max_attempts": 3,
-        "was_truncated": False,
-        "error_type": "none",
-        "error_details": "",
-        "status": "pending",
-    }
-
-    try:
-        result = await latex_pipeline.ainvoke(initial_state)
-    except asyncio.CancelledError:
-        log.warning("Pipeline cancelled (server shutting down or client disconnected)")
-        raise HTTPException(status_code=503, detail="Request cancelled — server is shutting down")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.exception("LaTeX pipeline error")
-        raise HTTPException(status_code=500, detail=f"LaTeX pipeline error: {str(e)}")
-
-    if result["status"] == "success":
-        log.info(
-            f"Pipeline succeeded on attempt {result['attempt']} "
-            f"({len(result['pdf_bytes'])} bytes, {result['charts_generated']} charts)"
-        )
-        return Response(
-            content=result["pdf_bytes"],
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename={request.output_type}.pdf",
-                "Content-Length": str(len(result["pdf_bytes"])),
-                "X-Charts-Generated": str(result["charts_generated"]),
-                "X-Pipeline-Attempts": str(result["attempt"]),
-            }
-        )
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"LaTeX generation failed after {result['attempt']} attempts: "
-                f"{result['error_details'][:500]}"
-            ),
-        )
-
-
 # ============================================================================
-# PYTHON (ReportLab) PDF GENERATION ENDPOINTS
-# ============================================================================
-# These endpoints mirror /codegen-generic and /codegen-company but generate
-# PDFs using Python ReportLab + Plotly instead of LaTeX compilation.
-# The content is the same; only the PDF rendering engine changes.
+# PDF / PPTX GENERATION ENDPOINTS  (ReportLab + Plotly)
 # ============================================================================
 
 @router.post("/python-codegen-generic")
 async def python_code_generate_generic(request: GenericCodeGenerateRequest):
     """
-    Generate PDF using Python ReportLab (no LaTeX) with GENERIC report/presentation templates.
-    
-    Same as /codegen-generic but uses ReportLab for PDF rendering and Plotly for charts.
+    Generate PDF/PPTX using ReportLab with GENERIC report/presentation templates.
     
     Parameters:
     - prompt: The expanded prompt generated by /buildprompt
@@ -995,9 +702,7 @@ STRICT REQUIREMENTS:
 @router.post("/python-codegen-company")
 async def python_code_generate_company(request: CompanyCodeGenerateRequest):
     """
-    Generate PDF using Python ReportLab (no LaTeX) with COMPANY-SPECIFIC templates.
-    
-    Same as /codegen-company but uses ReportLab for PDF rendering and Plotly for charts.
+    Generate PDF/PPTX using ReportLab with COMPANY-SPECIFIC templates.
     
     Parameters:
     - prompt: The expanded prompt
@@ -1202,124 +907,3 @@ async def python_pdf_download(task_id: str):
     )
 
 
-@router.post("/codegen-company")
-async def code_generate_company(request: CompanyCodeGenerateRequest):
-    """
-    Generate LaTeX code and compile to PDF using COMPANY-SPECIFIC report/presentation templates.
-    
-    Parameters:
-    - prompt: The expanded prompt
-    - company_name: Company name for branding (logo, font)
-    - num_pages: Number of pages/slides
-    - output_type: "report" or "presentation"
-    - max_tokens: Maximum tokens for LaTeX generation
-    - temperature: Temperature for generation
-    """
-    from prompts import company_presentation_prompt, company_report_prompt
-    
-    log.info(f"Generating company-specific {request.output_type} for {request.company_name} with {request.num_pages} pages")
-    
-    # Select the appropriate prompt template based on output type
-    if request.output_type == "presentation":
-        template_prompt = company_presentation_prompt(
-            request.prompt, request.company_name, request.num_pages
-        )
-        page_type = "slides"
-    else:
-        template_prompt = company_report_prompt(
-            request.prompt, request.company_name, request.num_pages
-        )
-        page_type = "pages"
-    
-    # Compute max_tokens: for reports, derive from page count; for presentations, use request value
-    if request.output_type == "report":
-        effective_max_tokens = pages_to_max_tokens(request.num_pages)
-    else:
-        effective_max_tokens = 8000
-    
-    # Token budget per page to enforce strict page count
-    tokens_per_page = effective_max_tokens // request.num_pages if request.num_pages else 800
-    
-    # Create strict system prompt with page count enforcement
-    system_prompt = f"""You are an expert LuaLaTeX developer. Generate complete, error-free LuaLaTeX code.
-
-PAGE COUNT ENFORCEMENT (NON-NEGOTIABLE):
-- You MUST generate EXACTLY {request.num_pages} {page_type} of CONTENT (excluding title page and ToC)
-- Budget: ~{tokens_per_page} tokens per {page_type[:-1]}. Do NOT exceed this.
-- Count your pages as you write. After page {request.num_pages}, STOP and close the document.
-- When you reach page {max(1, request.num_pages - 1)}, begin your final section/conclusion.
-
-STRICT REQUIREMENTS:
-- Generate COMPLETE LaTeX document that compiles without errors
-- MUST end with \\end{{document}} — NO truncated output
-- Add \\setlength{{\\headheight}}{{40pt}} after geometry package to prevent fancyhdr warnings
-- Balance content distribution across all {page_type}
-- Quality over quantity — concise, professional content that fits the page limit
-
-TITLE PAGE (CRITICAL — NO blank first page):
-- Do NOT use \\title{{}}, \\author{{}}, \\date{{}}, or \\maketitle — they create blank pages
-- Immediately after \\begin{{document}}, write \\begin{{titlepage}} with visible content
-- The very first PDF page must show the title, logo, and author info — NEVER a blank page"""
-    
-    # Run LaTeX generation pipeline with LangGraph retry logic
-    from latex_retry_graph import latex_pipeline
-
-    log.info(
-        f"Starting LaTeX retry pipeline for {request.company_name} "
-        f"{request.output_type} — {request.num_pages} {page_type} (max_tokens={effective_max_tokens})"
-    )
-
-    initial_state = {
-        "original_prompt": template_prompt,
-        "system_prompt": system_prompt,
-        "max_tokens": effective_max_tokens,
-        "temperature": 0.3,
-        "output_type": request.output_type,
-        "latex_code": "",
-        "bib_content": "",
-        "strategy_text": "",
-        "sanitized_latex": "",
-        "pdf_bytes": b"",
-        "charts_generated": 0,
-        "attempt": 1,
-        "max_attempts": 3,
-        "was_truncated": False,
-        "error_type": "none",
-        "error_details": "",
-        "status": "pending",
-    }
-
-    try:
-        result = await latex_pipeline.ainvoke(initial_state)
-    except asyncio.CancelledError:
-        log.warning("Pipeline cancelled (server shutting down or client disconnected)")
-        raise HTTPException(status_code=503, detail="Request cancelled — server is shutting down")
-    except HTTPException:
-        raise
-    except Exception as e:
-        log.exception("LaTeX pipeline error")
-        raise HTTPException(status_code=500, detail=f"LaTeX pipeline error: {str(e)}")
-
-    if result["status"] == "success":
-        log.info(
-            f"Pipeline succeeded on attempt {result['attempt']} "
-            f"({len(result['pdf_bytes'])} bytes, {result['charts_generated']} charts)"
-        )
-        return Response(
-            content=result["pdf_bytes"],
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename={request.company_name}_{request.output_type}.pdf",
-                "Content-Length": str(len(result["pdf_bytes"])),
-                "X-Charts-Generated": str(result["charts_generated"]),
-                "X-Pipeline-Attempts": str(result["attempt"]),
-            }
-        )
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"LaTeX generation failed after {result['attempt']} attempts: "
-                f"{result['error_details'][:500]}"
-            ),
-        )
