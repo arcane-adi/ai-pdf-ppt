@@ -53,10 +53,14 @@ class PythonPDFPipelineState(TypedDict):
     temperature: float
     output_type: str            # "report" | "presentation"
     num_pages: int              # Requested page/slide count
+    news_query: str             # Short user-facing query for the external news agent
     # Parallel generation outputs
     content_json_raw: str       # Raw JSON string from Claude
     references_raw: str         # Raw references JSON from Claude
     strategy_raw: str           # Raw strategy JSON from Claude
+    # External news agent (real-time web content + citations)
+    external_news_section: dict # Ready-to-merge section dict, or {} on failure
+    external_news_refs: list    # Real-URL references, or [] on failure
     # Post-merge
     merged_content: dict        # Parsed and merged content dictionary
     # Rendering
@@ -77,11 +81,13 @@ class PythonPDFPipelineState(TypedDict):
 # ══════════════════════════════════════════════════════════════════════════════
 
 async def fan_out_node(state: PythonPDFPipelineState) -> dict:
-    """Launch three Claude calls in parallel: content JSON, references, strategy."""
+    """Launch parallel tasks: content JSON, references, strategy, and real-time
+    external news (with live citations)."""
     from marketintel_endpoints import _call_claude
+    from external_news_client import build_news_section
 
     attempt = state["attempt"]
-    log.info("[Python PDF · Attempt %d] Fan-out → 3 parallel generations …", attempt)
+    log.info("[Python PDF · Attempt %d] Fan-out → 4 parallel generations …", attempt)
 
     # ── 1. Main content JSON ──────────────────────────────────────────────
     content_task = _call_claude(
@@ -122,7 +128,14 @@ async def fan_out_node(state: PythonPDFPipelineState) -> dict:
         temperature=0.4,
     )
 
-    # ── Run all three concurrently ────────────────────────────────────────
+    # ── 4. External news agent (real-time web content + live citations) ───
+    # This hits a 3rd-party API that can be slow or occasionally down.
+    # build_news_section() never raises — it returns (None, []) on failure
+    # so the rest of the pipeline continues with Claude-only content.
+    news_query = state.get("news_query") or state.get("original_prompt") or ""
+    news_task = build_news_section(news_query)
+
+    # ── Run all four concurrently ─────────────────────────────────────────
     # Match the per-call timeout in _call_claude (which now retries
     # transient errors internally), then add headroom for the gather.
     individual_timeout = min(max(120.0, state["max_tokens"] * 0.045), 900.0)
@@ -131,8 +144,8 @@ async def fan_out_node(state: PythonPDFPipelineState) -> dict:
     gather_timeout = individual_timeout + 180.0
 
     try:
-        content_raw, refs_raw, strategy_raw = await asyncio.wait_for(
-            asyncio.gather(content_task, ref_task, strategy_task),
+        content_raw, refs_raw, strategy_raw, news_result = await asyncio.wait_for(
+            asyncio.gather(content_task, ref_task, strategy_task, news_task),
             timeout=gather_timeout,
         )
     except asyncio.TimeoutError:
@@ -145,16 +158,23 @@ async def fan_out_node(state: PythonPDFPipelineState) -> dict:
             "one or more Claude API calls did not respond in time"
         )
 
+    # Unpack news result (section, references)
+    news_section, news_refs = news_result if news_result else (None, [])
+
     log.info(
         "[Python PDF · Attempt %d] Fan-out complete — "
-        "Content %d chars | Refs %d chars | Strategy %d chars",
+        "Content %d chars | Refs %d chars | Strategy %d chars | "
+        "News section: %s (%d refs)",
         attempt, len(content_raw), len(refs_raw), len(strategy_raw),
+        "yes" if news_section else "no", len(news_refs),
     )
 
     return {
         "content_json_raw": content_raw,
         "references_raw": refs_raw,
         "strategy_raw": strategy_raw,
+        "external_news_section": news_section or {},
+        "external_news_refs": news_refs or [],
     }
 
 
@@ -208,6 +228,46 @@ async def merge_node(state: PythonPDFPipelineState) -> dict:
                 "[Python PDF] Merged %d references (total: %d)",
                 len(parsed_refs), len(existing_refs),
             )
+
+    # ── Inject external news section (real-time web content) ──────────────
+    # Placed up front — right after the Executive Summary / Overview so
+    # readers get the latest reporting before the Claude-synthesised analysis.
+    news_section = state.get("external_news_section") or {}
+    if news_section and news_section.get("content"):
+        sections = content.get("sections", [])
+        # Find the first section that is NOT executive-summary/overview/intro
+        _head_titles = ("executive summary", "overview", "introduction")
+        insert_at = 0
+        for idx, sec in enumerate(sections):
+            title_lc = (sec.get("title") or "").strip().lower()
+            if any(h in title_lc for h in _head_titles):
+                insert_at = idx + 1
+            else:
+                break
+        sections.insert(insert_at, news_section)
+        content["sections"] = sections
+        log.info(
+            "[Python PDF] Injected external news section '%s' at position %d "
+            "(%d blocks)",
+            news_section.get("title", "?"), insert_at,
+            len(news_section.get("content", [])),
+        )
+
+    # ── Merge external news references (real URLs) ───────────────────────
+    # Put external-news refs FIRST so they survive page-trimming (which
+    # truncates from the tail).  These carry real clickable URLs while
+    # Claude-generated refs are typically synthetic.
+    news_refs = state.get("external_news_refs") or []
+    if news_refs:
+        existing_refs = content.get("references", [])
+        existing_keys = {r.get("key") for r in existing_refs}
+        new_refs = [r for r in news_refs if r.get("key") not in existing_keys]
+        content["references"] = new_refs + existing_refs
+        log.info(
+            "[Python PDF] Merged %d external-news references with real URLs "
+            "(total: %d)",
+            len(new_refs), len(content["references"]),
+        )
 
     # ── Parse strategy ────────────────────────────────────────────────────
     strategy_raw = state.get("strategy_raw", "") or ""

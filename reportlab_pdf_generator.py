@@ -1284,11 +1284,15 @@ def _render_presentation_block(
 # Report PDF Builder
 # ════════════════════════════════════════════════════════════════════════════
 
+# Max references rendered — keeps the References section to a single page.
+_MAX_RENDERED_REFS = 12
+
+
 def build_report_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
     """Build a professional A4 report PDF from structured JSON content."""
     metadata   = content.get("metadata", {})
     sections   = content.get("sections", [])
-    references = content.get("references", [])
+    references = content.get("references", [])[:_MAX_RENDERED_REFS]
 
     title       = metadata.get("title", "Market Research Report")
     subtitle    = metadata.get("subtitle", "")
@@ -1463,19 +1467,20 @@ def build_report_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
         story.append(Spacer(1, 8))
 
         for i, ref in enumerate(references, 1):
-            r_author = ref.get("author", "Unknown")
-            r_title  = ref.get("title", "Untitled")
-            r_year   = ref.get("year", "n.d.")
-            r_source = ref.get("source", "")
-            r_url    = ref.get("url", "")
+            r_author = _html_escape(ref.get("author", "Unknown"))
+            r_title  = _html_escape(ref.get("title", "Untitled"))
+            r_year   = _html_escape(ref.get("year", "n.d."))
+            r_source = _html_escape(ref.get("source", ""))
+            r_url    = (ref.get("url") or "").strip()
 
-            ref_text = f"[{i}] {r_author}. ({r_year}). {r_title}."
+            ref_html = f"[{i}] {r_author}. ({r_year}). {r_title}."
             if r_source:
-                ref_text += f" {r_source}."
+                ref_html += f" {r_source}."
             if r_url:
-                ref_text += f" {r_url}"
+                safe_url = _html_escape(r_url)
+                ref_html += f' <a href="{safe_url}" color="blue">{safe_url}</a>'
 
-            story.append(_safe_paragraph(ref_text, styles["ReferenceItem"]))
+            story.append(Paragraph(ref_html, styles["ReferenceItem"]))
 
     # ════════════════════════════════════════════════════════════════════
     # BUILD PDF (multiBuild for TOC page numbers)
@@ -1517,7 +1522,7 @@ def build_presentation_pdf(content: Dict[str, Any], work_dir: str) -> bytes:
     """Build a 16:9 landscape presentation PDF from structured JSON content."""
     metadata   = content.get("metadata", {})
     sections   = content.get("sections", [])
-    references = content.get("references", [])
+    references = content.get("references", [])[:_MAX_RENDERED_REFS]
 
     title       = metadata.get("title", "Market Research Presentation")
     subtitle    = metadata.get("subtitle", "")
@@ -1709,7 +1714,7 @@ def build_presentation_pptx(
 
     metadata   = content.get("metadata", {})
     sections   = content.get("sections", [])
-    references = content.get("references", [])
+    references = content.get("references", [])[:_MAX_RENDERED_REFS]
 
     title       = metadata.get("title", "Market Research Presentation")
     subtitle    = metadata.get("subtitle", "")
@@ -2177,6 +2182,9 @@ def build_presentation_pptx(
             source = ref.get("source", "")
             if source:
                 ref_text += f" {source}."
+            r_url = (ref.get("url") or "").strip()
+            if r_url:
+                ref_text += f" {r_url}"
             all_ref_texts.append(ref_text)
 
         refs_per_slide = 8
@@ -2774,24 +2782,41 @@ def trim_content_for_pages(
 
     # ── Pass 3+: Truncate text + limit table rows ────────────────────
     if pass_num >= 3:
-        base_words = int(60 * scale)
-        max_words = max(25, int(base_words * keep_ratio) + 10)
+        base_words = int(80 * scale)
+        max_words = max(40, int(base_words * keep_ratio) + 10)
         max_rows = max(3, int(6 * keep_ratio))
         max_bullet = max(3, int(6 * keep_ratio))
         for sec in sections:
             for block in sec.get("content", []):
                 btype = block.get("type", "")
                 if btype == "paragraph":
-                    words = (block.get("text") or "").split()
+                    text = block.get("text") or ""
+                    words = text.split()
                     if len(words) > max_words:
-                        block["text"] = " ".join(words[:max_words]) + "."
+                        truncated = " ".join(words[:max_words])
+                        # Cut at the last sentence boundary to avoid
+                        # mid-word/mid-sentence fragments.
+                        last_end = max(
+                            truncated.rfind("."),
+                            truncated.rfind("!"),
+                            truncated.rfind("?"),
+                        )
+                        if last_end > len(truncated) * 0.5:
+                            block["text"] = truncated[:last_end + 1]
+                        else:
+                            block["text"] = truncated.rstrip(",;: ") + "."
                 elif btype == "bullet_list":
                     items = block.get("items", [])
                     block["items"] = items[:max_bullet]
                     for j, item in enumerate(block["items"]):
                         words = item.split()
                         if len(words) > max_words:
-                            block["items"][j] = " ".join(words[:max_words]) + "."
+                            truncated = " ".join(words[:max_words])
+                            last_end = truncated.rfind(".")
+                            if last_end > len(truncated) * 0.5:
+                                block["items"][j] = truncated[:last_end + 1]
+                            else:
+                                block["items"][j] = truncated.rstrip(",;: ") + "."
                 elif btype == "table":
                     rows = block.get("rows", [])
                     if len(rows) > max_rows:

@@ -10,7 +10,15 @@ from fastapi.middleware.cors import CORSMiddleware
 # Load environment variables from .env file
 load_dotenv()
 
+# ── Logging setup ─────────────────────────────────────────────────────────
+# Attach a console handler to the app logger so that all log.info / log.warning
+# messages (e.g. [External News], [Python PDF]) are visible in the terminal.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s:     %(message)s",
+)
 log = logging.getLogger("market-intelligence-backend")
+log.setLevel(logging.DEBUG)
 
 
 @asynccontextmanager
