@@ -1,7 +1,7 @@
 trigger:
   branches:
     include:
-      - pdf-gen-report
+      - external-data
 
 variables:
   ACR_NAME: bdosaarthiacrdev
