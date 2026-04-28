@@ -99,6 +99,7 @@ COPY --chown=appuser:appuser gcp_test.py .
 COPY --chown=appuser:appuser reportlab_pdf_generator.py .
 COPY --chown=appuser:appuser python_pdf_prompts.py .
 COPY --chown=appuser:appuser python_pdf_retry_graph.py .
+COPY --chown=appuser:appuser external_news_client.py .
 
 # Switch to non-root user
 USER appuser
