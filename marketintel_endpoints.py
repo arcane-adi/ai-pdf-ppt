@@ -12,6 +12,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from pydantic import BaseModel, Field ,conint
 
 from company_data_constants import get_company_data
@@ -21,6 +22,16 @@ router = APIRouter()
 
 # Load environment variables
 load_dotenv()
+
+# ============================================================================
+# Azure credential setup (DefaultAzureCredential + bearer token)
+# ============================================================================
+
+_credential = DefaultAzureCredential()
+_token_provider = get_bearer_token_provider(
+    _credential,
+    "https://cognitiveservices.azure.com/.default"
+)
 
 
 # ============================================================================
@@ -214,10 +225,10 @@ async def _call_claude(
     """
     Call Azure Anthropic Claude API to generate text.
 
-    Uses **streaming mode** for large token budgets (≥ 8 000) so that the
+    Uses DefaultAzureCredential with bearer token for authentication.
+    Uses **streaming mode** for large token budgets (>= 8 000) so that the
     Azure gateway sees data flowing and does not kill the connection at
-    its ~300 s idle timeout.  Smaller requests use the normal non-streaming
-    path for simplicity.
+    its ~300 s idle timeout.
 
     Args:
         prompt: The user prompt to send to Claude
@@ -235,20 +246,15 @@ async def _call_claude(
     # Get configuration from environment
     endpoint = os.getenv("ANTHROPIC_ENDPOINT")
     deployment = model or os.getenv("ANTHROPIC_DEPLOYMENT", "claude-sonnet-4-5-saarathi02")
-    api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("AZURE_OPENAI_API_KEY")
     version = os.getenv("ANTHROPIC_VERSION", "2023-06-01")
 
     if not endpoint:
         raise HTTPException(status_code=500, detail="ANTHROPIC_ENDPOINT not configured")
 
-    if not api_key:
-        raise HTTPException(status_code=500, detail="API key not configured")
+    # Get a fresh bearer token via DefaultAzureCredential
+    bearer_token = _token_provider()
 
-    # Build the messages URL from any supported base format:
-    #   1) https://.../anthropic/v1/messages
-    #   2) https://.../anthropic/v1
-    #   3) https://.../anthropic
-    #   4) https://... (resource root)
+    # Build the messages URL from any supported base format
     endpoint = endpoint.strip().rstrip("/")
     if endpoint.endswith("/anthropic/v1/messages"):
         messages_url = endpoint
@@ -259,11 +265,10 @@ async def _call_claude(
     else:
         messages_url = f"{endpoint}/anthropic/v1/messages"
 
-    # Build headers
+    # Build headers — use Bearer token from DefaultAzureCredential
     headers = {
         "content-type": "application/json",
-        "x-api-key": api_key,
-        "api-key": api_key,
+        "Authorization": f"Bearer {bearer_token}",
     }
     if version:
         headers["anthropic-version"] = version
@@ -286,7 +291,7 @@ async def _call_claude(
         payload["system"] = system_prompt
 
     # Use streaming for large token budgets to avoid the Azure gateway
-    # ~300 s idle-connection timeout (kills non-streaming calls > ~5 min).
+    # ~300 s idle-connection timeout.
     use_streaming = max_tokens >= 8000
 
     if use_streaming:
@@ -299,8 +304,6 @@ async def _call_claude(
     )
 
     # Scale timeout with token budget.
-    # Streaming keeps the connection alive but we still need a generous
-    # upper bound for the full generation time.
     timeout_seconds = min(max(120.0, max_tokens * 0.045), 900.0)
 
     # Retry transient errors (server disconnect, read errors) with backoff.
@@ -376,7 +379,6 @@ async def _call_claude_streaming(
     ) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             if resp.status_code != 200:
-                # Read the body so we can report the error
                 await resp.aread()
                 error_detail = f"Claude API error: {resp.status_code}"
                 try:
@@ -390,7 +392,6 @@ async def _call_claude_streaming(
                     raise httpx.ReadError("API overloaded (529)")
                 raise HTTPException(status_code=resp.status_code, detail=error_detail)
 
-            # Parse SSE events line by line
             async for line in resp.aiter_lines():
                 line = line.strip()
                 if not line or line.startswith("event:"):
