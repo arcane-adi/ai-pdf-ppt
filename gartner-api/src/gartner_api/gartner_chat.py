@@ -36,12 +36,12 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 import ssl
 import urllib3
 
-try:
+if __package__:
     from .shared_resources import get_embeddings, validate_model_name, resolve_model_label
     from .agents.gartner_agent import get_gartner_agent, GartnerResponse
     from .gartner_db import get_cached_gartner_vectorstore
     from .gcp_test import get_bucket
-except ImportError:
+else:
     from shared_resources import get_embeddings, validate_model_name, resolve_model_label
     from agents.gartner_agent import get_gartner_agent, GartnerResponse
     from gartner_db import get_cached_gartner_vectorstore

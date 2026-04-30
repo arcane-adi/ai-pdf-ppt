@@ -13,10 +13,10 @@ from langchain_core.documents import Document
 from langchain_openai import AzureOpenAIEmbeddings
 import requests
 from pinecone import Pinecone
-try:
+if __package__:
    from .shared_resources import get_embeddings, EMBED_DEPLOYMENT, global_cached, AZURE_EMBEDDINGS_ENDPOINT, AZURE_EMBEDDINGS_API_VERSION, _get_azure_token_provider
    from .gcp_test import get_bucket
-except ImportError:
+else:
    from shared_resources import get_embeddings, EMBED_DEPLOYMENT, global_cached, AZURE_EMBEDDINGS_ENDPOINT, AZURE_EMBEDDINGS_API_VERSION, _get_azure_token_provider
    from gcp_test import get_bucket
 import hashlib

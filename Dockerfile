@@ -43,10 +43,12 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     "orjson>=3.9" \
     "loguru>=0.7" \
     "pinecone>=8.1.2" \
+    "requests" \
     "langchain-openai" \
     "langchain-community" \
     "langchain-classic" \
     "langchain-core" \
+    "langchain-text-splitters" \
     "langchain>=0.1" \
     "pymupdf" \
     "pillow" \
@@ -125,6 +127,7 @@ USER appuser
 # Environment variables
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="/app/gartner-api/src" \
     LOG_LEVEL=INFO \
     PORT=8000
 
