@@ -173,12 +173,12 @@ EMBED_DEPLOYMENT = os.getenv(
     "AZURE_OPENAI_EMBEDDING_MODEL", "text-embedding-3-large"
 )
 
-AZURE_GPT5_ENDPOINT = os.getenv("AZURE_ENDPOINT", "")
+AZURE_GPT5_ENDPOINT = os.getenv("AZURE_ENDPOINT", "https://bdo-internal01-resource.services.ai.azure.com/")
 AZURE_GPT5_API_KEY = os.getenv("AZURE_API_KEY", "")
 AZURE_GPT5_API_VER = os.getenv("AZURE_GPT5_API_VERSION", "2024-12-01-preview")
 AZURE_GPT5_DEPLOYMENT = os.getenv("AZURE_GPT5_DEPLOYMENT", "gpt-5-Saarathi")
 
-CLAUDE_ENDPOINT_BASE = os.getenv("AZURE_ENDPOINT", "")
+CLAUDE_ENDPOINT_BASE = os.getenv("AZURE_ENDPOINT", "https://bdo-internal01-resource.services.ai.azure.com/")
 CLAUDE_ENDPOINT = (CLAUDE_ENDPOINT_BASE.rstrip("/") + "/anthropic") if CLAUDE_ENDPOINT_BASE else ""
 CLAUDE_API_KEY = os.getenv("AZURE_API_KEY", "")
 CLAUDE_DEPLOYMENT = os.getenv("AZURE_CLAUDE_DEPLOYMENT", "claude-sonnet-4-5-saarathi02")
