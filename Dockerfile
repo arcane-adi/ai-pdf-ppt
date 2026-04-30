@@ -26,18 +26,33 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     "fastapi>=0.128.0" \
     "httpx>=0.27.0" \
     "pydantic>=2.7.0" \
+    "pydantic-settings>=2.1" \
     "uvicorn[standard]>=0.30.0" \
     "azure-storage-blob>=12.20.0" \
     "azure-identity>=1.17.0" \
     "python-dotenv>=1.0.1" \
     "matplotlib>=3.9.0" \
-    "langgraph>=0.2.0" \
+    "langgraph>=0.4.0" \
     "anthropic>=0.84.0" \
+    "openai>=1.30.0" \
     "reportlab>=4.0.0" \
     "plotly>=5.18.0" \
     "plotly-geo" \
     "kaleido>=0.2.1" \
-    "python-pptx>=1.0.0"
+    "python-pptx>=1.0.0" \
+    "orjson>=3.9" \
+    "loguru>=0.7" \
+    "pinecone>=8.1.2" \
+    "langchain-openai" \
+    "langchain-community" \
+    "langchain-classic" \
+    "langchain-core" \
+    "langchain>=0.1" \
+    "pymupdf" \
+    "pillow" \
+    "numpy" \
+    "tqdm" \
+    "python-multipart>=0.0.27"
 
 # Stage 2: Production runtime
 FROM python:3.11-slim AS runtime
@@ -100,6 +115,9 @@ COPY --chown=appuser:appuser reportlab_pdf_generator.py .
 COPY --chown=appuser:appuser python_pdf_prompts.py .
 COPY --chown=appuser:appuser python_pdf_retry_graph.py .
 COPY --chown=appuser:appuser external_news_client.py .
+
+# Copy Gartner API package (Pinecone-backed RAG system)
+COPY --chown=appuser:appuser gartner-api/src/gartner_api/ ./gartner-api/src/gartner_api/
 
 # Switch to non-root user
 USER appuser
