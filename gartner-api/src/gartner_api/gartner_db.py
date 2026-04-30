@@ -7,7 +7,6 @@ from datetime import datetime
 import fitz  # PyMuPDF
 from PIL import Image
 import io
-import pytesseract
 from langchain_classic.text_splitter import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 from langchain_openai import AzureOpenAIEmbeddings
@@ -247,6 +246,7 @@ class PDFProcessor:
             # OCR fallback only if explicitly enabled (SLOW - use only during initial indexing)
             if ENABLE_OCR_DURING_INDEXING and len(text.strip()) < 50:
                 try:
+                    import pytesseract
                     pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5))  # Reduced from 2x to 1.5x
                     img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                     ocr_text = pytesseract.image_to_string(img)
@@ -280,6 +280,7 @@ class PDFProcessor:
             image_bytes = base_image["image"]
             
             try:
+                import pytesseract
                 # Convert to PIL Image
                 image = Image.open(io.BytesIO(image_bytes))
                 

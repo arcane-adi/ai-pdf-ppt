@@ -24,6 +24,7 @@ dependencies = [
     "orjson>=3.9",
     "loguru>=0.7",
     "faiss-cpu",
+    "pinecone>=8.1.2",
     "langchain-openai",
     "langchain-community",
     "langchain-classic",
