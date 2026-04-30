@@ -40,6 +40,8 @@ GARTNER_YEAR_FOLDERS = {
 }
 
 # Local Configuration
+FAISS_STORE_PATH = "faiss_gartner_index"
+FAISS_FOLDER_PATH = "faiss_gartner_index"
 JSON_OUTPUT_PATH = "gartner_documents.json"
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 300
@@ -586,8 +588,10 @@ class RAGPipeline:
         
         print(f"✅ Saved to {output_path}")
     
-    def create_faiss_vectorstore(self, store_path: str) -> FAISS:
+    def create_faiss_vectorstore(self, store_path: str):
         """Create and save FAISS vectorstore with batch processing."""
+        from langchain_community.vectorstores import FAISS
+
         if not self.all_documents:
             raise ValueError("No documents to process. Run process_all_pdfs() first.")
         
