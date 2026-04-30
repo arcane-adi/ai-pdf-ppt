@@ -9,14 +9,15 @@ from PIL import Image
 import io
 import pytesseract
 from langchain_classic.text_splitter import RecursiveCharacterTextSplitter
-from langchain_classic.schema import Document
-from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain_openai import AzureOpenAIEmbeddings
+import requests
+from pinecone import Pinecone
 try:
-   from .shared_resources import get_embeddings, EMBED_DEPLOYMENT, global_cached
+   from .shared_resources import get_embeddings, EMBED_DEPLOYMENT, global_cached, AZURE_EMBEDDINGS_ENDPOINT, AZURE_EMBEDDINGS_API_VERSION, _get_azure_token_provider
    from .gcp_test import get_bucket
 except ImportError:
-   from shared_resources import get_embeddings, EMBED_DEPLOYMENT, global_cached
+   from shared_resources import get_embeddings, EMBED_DEPLOYMENT, global_cached, AZURE_EMBEDDINGS_ENDPOINT, AZURE_EMBEDDINGS_API_VERSION, _get_azure_token_provider
    from gcp_test import get_bucket
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,11 +25,14 @@ import threading
 from tqdm import tqdm
 from dotenv import load_dotenv
 import tempfile
+from functools import lru_cache
 
 load_dotenv()
 
-# GCS Configuration
-FAISS_FOLDER_PATH = "faiss_gartner_index"
+# Pinecone Configuration
+PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
+PINECONE_INDEX_NAME = os.getenv("PINECONE_GARTNER_INDEX", "gartner-index")
+
 GARTNER_YEAR_FOLDERS = {
     "2023": "G2023",
     "2024": "G2024",
@@ -36,8 +40,6 @@ GARTNER_YEAR_FOLDERS = {
 }
 
 # Local Configuration
-FAISS_STORE_PATH = "faiss_gartner_index"
-FAISS_LOCAL_CACHE_PATH = os.getenv("FAISS_LOCAL_CACHE_PATH", "faiss_gartner_local_cache")
 JSON_OUTPUT_PATH = "gartner_documents.json"
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 300
@@ -53,96 +55,89 @@ ENABLE_OCR_DURING_INDEXING = os.getenv("ENABLE_OCR_DURING_INDEXING", "false").lo
 
 
 # -----------------------------------------------------------------------------------
-# Azure File Share Helpers
+# Pinecone Helpers
 # -----------------------------------------------------------------------------------
 
-def _load_faiss_from_local_cache() -> Optional[FAISS]:
-    """Try loading FAISS from local disk cache (instant, no network)."""
-    try:
-        if not os.path.exists(FAISS_LOCAL_CACHE_PATH):
-            return None
-        # Check that required FAISS files exist
-        required_files = ["index.faiss", "index.pkl"]
-        for fname in required_files:
-            if not os.path.exists(os.path.join(FAISS_LOCAL_CACHE_PATH, fname)):
-                return None
-        embeddings = get_embeddings()
-        vectorstore = FAISS.load_local(
-            FAISS_LOCAL_CACHE_PATH, embeddings, allow_dangerous_deserialization=True
-        )
-        print(f"⚡ FAISS vectorstore loaded from local cache ({FAISS_LOCAL_CACHE_PATH})")
-        return vectorstore
-    except Exception as e:
-        print(f"⚠️ Local FAISS cache load failed: {e}")
-        return None
+@lru_cache(maxsize=1)
+def _get_pinecone_index():
+    """Get a Pinecone Index client (cached process-wide)."""
+    if not PINECONE_API_KEY:
+        raise RuntimeError("PINECONE_API_KEY not set in environment variables.")
+    session = requests.Session()
+    session.trust_env = True
+    pc = Pinecone(api_key=PINECONE_API_KEY, session=session)
+    return pc.Index(PINECONE_INDEX_NAME)
 
 
-def _download_faiss_from_azure_to_local() -> Optional[str]:
-    """Download FAISS files from Azure Blob Storage and persist to local disk cache.
-    Returns the local cache path on success, None on failure."""
-    try:
-        container = get_bucket()
-        os.makedirs(FAISS_LOCAL_CACHE_PATH, exist_ok=True)
-
-        prefix = FAISS_FOLDER_PATH + "/"
-        blobs = list(container.list_blobs(name_starts_with=prefix))
-        if not blobs:
-            print(f"❌ No FAISS files found in {container.container_name}/{prefix}")
-            return None
-
-        print(f"📥 Downloading FAISS files from Azure Blob Storage → {FAISS_LOCAL_CACHE_PATH} ...")
-        for blob_item in blobs:
-            # Extract just the filename (strip the prefix)
-            filename = blob_item.name[len(prefix):]
-            if not filename or filename.endswith("/"):
-                continue
-
-            blob_client = container.get_blob_client(blob_item.name)
-            file_bytes = blob_client.download_blob().readall()
-            local_path = os.path.join(FAISS_LOCAL_CACHE_PATH, filename)
-            tmp_path = local_path + ".tmp"
-            with open(tmp_path, "wb") as f:
-                f.write(file_bytes)
-            os.replace(tmp_path, local_path)
-
-        print(f"✅ FAISS files persisted to {FAISS_LOCAL_CACHE_PATH}")
-        return FAISS_LOCAL_CACHE_PATH
-    except Exception as e:
-        print(f"❌ Error downloading FAISS from Azure Blob Storage: {e}")
-        return None
+@lru_cache(maxsize=1)
+def _get_embeddings_client():
+    """Get a dedicated Azure OpenAI client for embeddings (cached)."""
+    from openai import AzureOpenAI
+    return AzureOpenAI(
+        azure_ad_token_provider=_get_azure_token_provider(),
+        api_version=AZURE_EMBEDDINGS_API_VERSION,
+        azure_endpoint=AZURE_EMBEDDINGS_ENDPOINT,
+    )
 
 
-@global_cached(ttl_minutes=480)  # 8 hours – FAISS index rarely changes
-def load_faiss_from_azure() -> Optional[FAISS]:
-    """Load FAISS vectorstore with local-first strategy.
+def _get_query_embedding(text: str) -> List[float]:
+    """Generate embedding for a query using Azure OpenAI embeddings endpoint."""
+    client = _get_embeddings_client()
+    response = client.embeddings.create(input=[text], model=EMBED_DEPLOYMENT)
+    return response.data[0].embedding
 
-    1. Try local disk cache (instant, no network).
-    2. If missing, download from Azure and persist locally.
-    3. Return the loaded vectorstore (cached in memory for 8 hours).
+
+class PineconeVectorStore:
+    """A lightweight wrapper around Pinecone that mimics the FAISS
+    similarity_search interface used by the rest of the codebase."""
+
+    def __init__(self):
+        self._index = _get_pinecone_index()
+
+    def similarity_search(
+        self,
+        query: str,
+        k: int = 5,
+        filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Document]:
+        """Query Pinecone and return LangChain Document objects."""
+        query_embedding = _get_query_embedding(query)
+
+        query_params: Dict[str, Any] = {
+            "vector": query_embedding,
+            "top_k": k,
+            "include_metadata": True,
+        }
+        if filter:
+            query_params["filter"] = filter
+
+        results = self._index.query(**query_params)
+
+        documents: List[Document] = []
+        for match in results.get("matches", []):
+            metadata = match.get("metadata", {})
+            # The 'text' field holds the original page_content
+            page_content = metadata.pop("text", "")
+            documents.append(Document(page_content=page_content, metadata=metadata))
+
+        return documents
+
+
+@global_cached(ttl_minutes=480)
+def get_cached_gartner_vectorstore() -> Optional[PineconeVectorStore]:
+    """Get a PineconeVectorStore instance for the Gartner index.
+
+    This function is used by other modules like gartner_chat.py and gartner_agent.py.
+    Replaces the previous FAISS-based Azure Blob download approach.
     """
-    # Step 1: Try local cache first (< 1 second)
-    vs = _load_faiss_from_local_cache()
-    if vs is not None:
-        return vs
-
-    # Step 2: Download from Azure and persist locally
-    cache_path = _download_faiss_from_azure_to_local()
-    if cache_path is None:
-        return None
-
-    # Step 3: Load from the freshly downloaded local cache
-    vs = _load_faiss_from_local_cache()
-    if vs is not None:
-        return vs
-
-    # Fallback: load directly from temp dir (should not reach here)
     try:
-        embeddings = get_embeddings()
-        return FAISS.load_local(
-            cache_path, embeddings, allow_dangerous_deserialization=True
-        )
+        store = PineconeVectorStore()
+        # Verify connectivity with a lightweight stats call
+        _get_pinecone_index().describe_index_stats()
+        print(f"✅ Pinecone vectorstore connected (index: {PINECONE_INDEX_NAME})")
+        return store
     except Exception as e:
-        print(f"❌ Error loading FAISS: {e}")
+        print(f"❌ Error connecting to Pinecone: {e}")
         return None
 
 
@@ -205,13 +200,6 @@ def list_pdfs_from_azure() -> List[tuple[str, str, bytes]]:
     except Exception as e:
         print(f"❌ Error listing PDFs from Azure Blob Storage: {e}")
     return pdfs
-
-
-def get_cached_gartner_vectorstore() -> Optional[FAISS]:
-    """Get cached FAISS vectorstore from Azure File Share.
-    This function is used by other modules like GartnerChat.py
-    """
-    return load_faiss_from_azure()
 
 
 class PDFProcessor:

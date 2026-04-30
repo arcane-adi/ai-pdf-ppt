@@ -31,7 +31,6 @@ from pydantic import BaseModel
 from PIL import Image
 import fitz  # PyMuPDF
 from dotenv import load_dotenv
-from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 import ssl
@@ -245,17 +244,18 @@ class ListUploadsResponse(BaseModel):
 
 from functools import lru_cache
 
-# No lru_cache here — GartnerDB.load_faiss_from_azure already uses global_cached
-def _load_main_vectorstore() -> Optional[FAISS]:
-    """Load main vectorstore (delegates to cached GartnerDB loader)"""
+# No lru_cache here — gartner_db.get_cached_gartner_vectorstore already uses global_cached
+def _load_main_vectorstore():
+    """Load main vectorstore (delegates to cached Pinecone-backed loader)"""
     return get_cached_gartner_vectorstore()
 
-def _load_uploads_vectorstore() -> Optional[FAISS]:
-    """Load uploads vectorstore from local disk"""
+def _load_uploads_vectorstore():
+    """Load uploads vectorstore from local disk (FAISS for user uploads)"""
     try:
+        from langchain_community.vectorstores import FAISS as FAISSLocal
         embeddings = get_embeddings()
         if os.path.exists(FAISS_UPLOADS_PATH):
-            return FAISS.load_local(
+            return FAISSLocal.load_local(
                 FAISS_UPLOADS_PATH,
                 embeddings,
                 allow_dangerous_deserialization=True

@@ -62,12 +62,11 @@ from functools import lru_cache
 
 from langchain_core.documents import Document
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
-from langchain_community.vectorstores import FAISS
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 from ..shared_resources import get_llm, get_embeddings, get_model_for_request
-from ..gartner_db import get_cached_gartner_vectorstore
+from ..gartner_db import get_cached_gartner_vectorstore, PineconeVectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -319,13 +318,13 @@ def expand_queries(question: str) -> List[str]:
 
 
 def filtered_search(
-    db: FAISS,
+    db,
     query: str,
     k: int,
     years: List[str],
     content_type: Optional[str],
 ) -> List[Document]:
-    """Fast FAISS search with optional metadata filters."""
+    """Search Pinecone (or any vectorstore with similarity_search) with optional metadata filters."""
     if years or content_type:
         filter_base: Dict[str, Any] = {}
         if content_type:
@@ -361,8 +360,8 @@ def filtered_search(
 
 
 def search_combined_indexes(
-    main_db: Optional[FAISS],
-    upload_db: Optional[FAISS],
+    main_db,
+    upload_db,
     query: str,
     k: int,
     years: List[str],
@@ -499,7 +498,7 @@ class ResearchAgent:
 
             if main_db is None:
                 return {
-                    "error": "No FAISS indexes available",
+                    "error": "No vector indexes available (Pinecone connection failed)",
                     "next_agent": "error_handler",
                     "agents_trace": state.get("agents_trace", []) + [self.name],
                 }
